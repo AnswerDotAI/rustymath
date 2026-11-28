@@ -13,14 +13,12 @@ use num_complex::Complex;
 use num_traits::{One, Zero};
 use std::{borrow::Cow, mem::MaybeUninit, sync::LazyLock};
 
-#[cfg(accelerate)]
-mod accelerate;
+#[cfg(accelerate)] mod accelerate;
 mod factor;
 mod inner;
 mod scalar;
 // The platform's own BLAS and LAPACK, which every `Tiled` type implements: Accelerate on macOS, and none elsewhere.
-#[cfg(accelerate)]
-pub(crate) use accelerate::Accelerated as Vendor;
+#[cfg(accelerate)] pub(crate) use accelerate::Accelerated as Vendor;
 #[cfg(not(accelerate))]
 pub(crate) trait Vendor {}
 #[cfg(not(accelerate))]
@@ -385,21 +383,17 @@ macro_rules! counts {
 counts!(i64 => i64, i32 => i32, i16 => i16, f64 => i64, f32 => i32);
 
 /// Steps of `p` in each packed block.
-#[doc(hidden)]
-pub const KC: usize = 256;
+#[doc(hidden)] pub const KC: usize = 256;
 /// Rows of `a` in each packed block.
-#[doc(hidden)]
-pub const MC: usize = 128;
+#[doc(hidden)] pub const MC: usize = 128;
 /// Columns of `b` in each packed block.
-#[doc(hidden)]
-pub const NC: usize = 2048;
+#[doc(hidden)] pub const NC: usize = 2048;
 
 /// The tile shapes, `[MR, NR]`, and the bytes in a vector. A tile holds the rows and columns of the result that a micro-kernel keeps in registers. AArch64 has 32 vector registers of 16 bytes, and AVX2 has 16 registers of 32 bytes. wasm has 16-byte vectors, and V8 gives it 16 registers on x86-64. The extremes and the counts compare at each step, and on AVX2 they need registers for those comparisons, so their tiles have fewer rows. `TIMES32` serves both `f32` and `i32` products, whose items take 4 bytes. A plain kernel's tile holds at most 32 items. On the Mac, plain tiles of 48 or more floats compiled to scalar code and ran 4 to 5 times slower.
 #[cfg(target_arch = "aarch64")]
 mod tiles {
     pub(super) const BYTES: usize = 16;
-    #[cfg(native)]
-    pub(super) const TIMES64: [usize; 2] = [8, 4];
+    #[cfg(native)] pub(super) const TIMES64: [usize; 2] = [8, 4];
     pub(super) const TIMES32: [usize; 2] = [8, 8];
     pub(super) const COMPARES64: [usize; 2] = [6, 8];
     pub(super) const COMPARES32: [usize; 2] = [6, 16];
@@ -408,8 +402,7 @@ mod tiles {
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
 mod tiles {
     pub(super) const BYTES: usize = 32;
-    #[cfg(native)]
-    pub(super) const TIMES64: [usize; 2] = [6, 8];
+    #[cfg(native)] pub(super) const TIMES64: [usize; 2] = [6, 8];
     pub(super) const TIMES32: [usize; 2] = [6, 16];
     pub(super) const COMPARES64: [usize; 2] = [4, 8];
     pub(super) const COMPARES32: [usize; 2] = [4, 16];
@@ -1215,12 +1208,9 @@ use plain::*;
     all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")
 ))]
 mod lanes {
-    #[cfg(target_arch = "aarch64")]
-    use core::arch::aarch64::*;
-    #[cfg(target_arch = "wasm32")]
-    use core::arch::wasm32::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
+    #[cfg(target_arch = "aarch64")] use core::arch::aarch64::*;
+    #[cfg(target_arch = "wasm32")] use core::arch::wasm32::*;
+    #[cfg(target_arch = "x86_64")] use core::arch::x86_64::*;
     macro_rules! kernels {
         ($($name:ident: $t:ty => $out:ty, $lanes:literal, $splat:ident, $load:ident, $start:expr, $load_out:ident, $store_out:ident, |$a:ident, $b:ident, $c:ident| $step:expr;)+) => {$(
             #[inline(always)]

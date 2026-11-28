@@ -48,4 +48,3 @@ addopts = "-p timeout"
 to_meta = ["export"]
 lib_path = "python/rustymath"
 put_version_in_init = false
-custom_sidebar = true

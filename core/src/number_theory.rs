@@ -425,11 +425,9 @@ const BIT: [u8; 30] = {
 /// The primes whose multiples each segment starts without, copied from a pattern instead of sieved.
 const PRESIEVED: [u64; 1] = [7];
 /// The bytes of a full segment. 32 KiB fits the L1 data cache of most CPUs.
-#[doc(hidden)]
-pub const BYTES: usize = 32768;
+#[doc(hidden)] pub const BYTES: usize = 32768;
 /// The bytes of the first segment. Segments double from it up to `BYTES`, so finding a few primes takes little sieving.
-#[doc(hidden)]
-pub const FIRST: usize = 128;
+#[doc(hidden)] pub const FIRST: usize = 128;
 /// The bytes after which the pattern of `PRESIEVED`'s multiples repeats.
 const PERIOD: u64 = product(&PRESIEVED);
 

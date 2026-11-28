@@ -1,10 +1,8 @@
 //! Maths in plain Rust. Its float functions take `f16`, `f32` and `f64`, each within 4 units in the last place (ulps) of the correctly rounded result. The README lists the functions with wider bounds. The crate also has APL's tolerant comparison, exact rationals, linear algebra, number theory and polynomials. Its Python functions evaluate eagerly and return Rustymath arrays or Python scalars.
-#[macro_use]
-pub mod slice;
+#[macro_use] pub mod slice;
 mod arc;
 mod arith;
-#[macro_use]
-pub mod buffer;
+#[macro_use] pub mod buffer;
 pub mod agreement;
 pub mod array;
 pub mod characters;

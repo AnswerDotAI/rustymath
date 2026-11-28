@@ -19,11 +19,9 @@ mod secular;
 pub(super) mod svd;
 mod truncated;
 /// Above this many rows, the native Hermitian eigensolver's divide and conquer splits a tridiagonal matrix's eigen problem in two. Implicit QL solves smaller ones. Tests size their matrices around it.
-#[doc(hidden)]
-pub const EIGH_CONQUER: usize = 64;
+#[doc(hidden)] pub const EIGH_CONQUER: usize = 64;
 /// Above this many columns, the native SVD's divide and conquer splits a bidiagonal matrix's SVD in two. The QR algorithm solves smaller ones. Tests size their matrices around it.
-#[doc(hidden)]
-pub const SVD_SPLIT: usize = 64;
+#[doc(hidden)] pub const SVD_SPLIT: usize = 64;
 
 /// Columns in each block of a blocked Cholesky factorization of an `n`×`n` matrix. A larger matrix takes wider blocks, whose trailing updates are longer matrix products. On the Mac this measured fastest from 256 to 1024 rows.
 fn cholesky_block(n: usize) -> usize { (n / 8).clamp(32, 128) }
@@ -73,13 +71,11 @@ pub(super) fn stride(n: usize) -> usize { if n > 0 && n % 128 == 0 { n + 8 } els
 /// Columns up to which `Reflections::q` applies one reflection at a time.
 const ONE_AT_A_TIME: usize = 64;
 /// Right-hand sides up to which `Reflections::apply_adjoint` applies one reflection at a time. For a 4096×16 `lstsq`, blocks measured as fast at 12 and faster from 16.
-#[doc(hidden)]
-pub const FEW_COLUMNS: usize = 12;
+#[doc(hidden)] pub const FEW_COLUMNS: usize = 12;
 /// Columns at which a block stops halving and factors one column at a time. A native lower triangular solve whose right-hand side is at least as wide as the matrix also stops halving at this many rows.
 const LEAF: usize = 16;
 /// Rows at which other native triangular solves stop halving. A leaf's own rows substitute with vector operations, and the rows below it update through a matrix product.
-#[cfg(native)]
-const NS: usize = 32;
+#[cfg(native)] const NS: usize = 32;
 
 /// An item type whose matrices rustymath factors: `f32`, `f64`, or a complex number with parts of either type. Only rustymath implements it, and the functions of this module call it. Its methods compile in rustymath.
 pub trait Factor: Scalar {

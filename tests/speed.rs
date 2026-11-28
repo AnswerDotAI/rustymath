@@ -4,8 +4,7 @@ use rustymath::{operation::Kernel, reduce::Reduction, *};
 use rustymath_timing::{self as timing, RUNS};
 use std::{collections::HashMap, hint::black_box, io::Write, marker::PhantomData, ops::Neg};
 
-#[global_allocator]
-static GUARD: timing::Counting<memory::Guard> = timing::Counting(memory::Guard::new());
+#[global_allocator] static GUARD: timing::Counting<memory::Guard> = timing::Counting(memory::Guard::new());
 pub mod support;
 
 const N: usize = 65_536;

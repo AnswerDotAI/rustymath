@@ -401,10 +401,8 @@ impl<F: Native> Reduction<Complex<F>> for Product {
 #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
 mod lanes {
     use super::*;
-    #[cfg(target_arch = "wasm32")]
-    use core::arch::wasm32::*;
-    #[cfg(target_arch = "aarch64")]
-    use core::arch::{aarch64::*, asm};
+    #[cfg(target_arch = "wasm32")] use core::arch::wasm32::*;
+    #[cfg(target_arch = "aarch64")] use core::arch::{aarch64::*, asm};
     /// How many running vectors a fold keeps.
     const PARTS: usize = 8;
     macro_rules! lanes {
@@ -553,8 +551,7 @@ mod lanes {
 /// Elsewhere, the folds and scans use `Folds`' defaults. A fold's loop of `Core::maximum` vectorizes, and each step of a scan is one `maxsd` or `minsd` on x86-64. With AVX2, `ordered_lanes` compares each row of `search::network` as one vector, through `vminps` and `vmaxps` or their `f64` forms, which give what `Core::minimum` and `Core::maximum` give. The default leaves its lanes to LLVM, which vectorizes `f32`'s block of 8 rows of 8 lanes across its rows, with shuffles and spills, and stores each lesser row through a masked store.
 #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
 mod plain {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    use core::arch::x86_64::*;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))] use core::arch::x86_64::*;
     macro_rules! plain {
         ($($t:ty: $lanes:literal, $load:ident, $min:ident, $max:ident;)+) => {$(
             impl super::Folds for $t {

@@ -5,8 +5,7 @@ use std::{alloc::{GlobalAlloc, Layout, System}, any::TypeId, io::Write, ptr::nul
 /// The smallest allocation that the guard counts, 64 KiB: an array of 65,536 bytes, or of 8,192 f64 items. A smaller one costs the guard one comparison.
 pub const LARGE: usize = 64 << 10;
 /// The smallest allocation that the guard asks Linux to back with huge pages, 4 MiB. Each block that size holds a whole 2 MiB huge page, wherever it starts.
-#[cfg(target_os = "linux")]
-const HUGE: usize = 4 << 20;
+#[cfg(target_os = "linux")] const HUGE: usize = 4 << 20;
 /// The bytes that [`admit`] counts for each item of an array: the size of an f64.
 const ITEM_BYTES: usize = 8;
 

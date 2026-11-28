@@ -2,8 +2,7 @@
 use rustymath::{error::Kind, layout::generated_len, memory::{Guard, LARGE, peak_held, set_checks, set_limit}};
 use std::alloc::{GlobalAlloc, Layout};
 
-#[global_allocator]
-static GUARD: Guard = Guard::new();
+#[global_allocator] static GUARD: Guard = Guard::new();
 
 const MIB: usize = 1 << 20;
 

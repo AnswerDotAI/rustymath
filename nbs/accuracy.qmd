@@ -1,3 +1,7 @@
+---
+order: 8
+---
+
 # Accuracy
 
 Float functions give results within 4 units in the last place (ulps) of the correctly rounded result, apart from the exceptions below. Where rustymath gives up a few ulps for real speed or a simpler implementation, the loss is listed below. An exactly representable result need not be returned exactly.

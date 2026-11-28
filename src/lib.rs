@@ -1,7 +1,6 @@
 //! Numerical kernels and value-semantic arrays.
 #![doc = include_str!("lib.md")]
-#[macro_use]
-extern crate rustymath_core;
+#[macro_use] extern crate rustymath_core;
 // The public surface is math, arrays and their execution facts, not every helper made public inside core so the kernels crate can call it.
 pub use rustymath_core::{
     Abs, Acos, Acosh, Add, Angle, Arg, Asin, Asinh, Atan, Atan2, Atanh, Betainc, BetaincAt, Betaincinv, Binom, BinomDk, BinomDn, BitAnd, BitOr, Bitwise, Cbrt,

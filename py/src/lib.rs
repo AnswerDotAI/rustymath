@@ -20,8 +20,7 @@ mod signal;
 mod structure;
 mod timing;
 
-#[global_allocator]
-static GUARD: rustymath::memory::Guard = rustymath::memory::Guard::new();
+#[global_allocator] static GUARD: rustymath::memory::Guard = rustymath::memory::Guard::new();
 
 /// Sets the thread limit for calls in the whole process, returning its previous setting. 0 restores the default, 1 runs serially.
 #[pyfunction]

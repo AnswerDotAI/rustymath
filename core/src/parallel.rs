@@ -2,11 +2,9 @@
 use crate::slice::Arg;
 use crate::{error::Error, interrupt::check};
 /// The clock that `parallel`'s rounds and the speed tests' timings read: the browser's in a browser build, where `std::time::Instant` panics.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub use std::time::Instant;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))] pub use std::time::Instant;
 use std::{mem::MaybeUninit, ops::Range, sync::atomic::{AtomicUsize, Ordering::Relaxed}, time::Duration};
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub use web_time::Instant;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] pub use web_time::Instant;
 
 /// The number of threads that calls split across, for the whole process, or 0 for the default pool's number.
 static THREADS: AtomicUsize = AtomicUsize::new(0);

@@ -281,8 +281,7 @@ impl<F: Float> Ops<F> for RangeOps {
 pub struct NativeOps<const FUSED: bool> { pub tolerance: Option<f64> }
 impl<const FUSED: bool> NativeOps<FUSED> { pub const DEFAULT: Self = Self { tolerance: None }; }
 pub type Floats = NativeOps<{ crate::FUSED }>;
-#[allow(non_upper_case_globals)]
-pub const Floats: Floats = NativeOps::DEFAULT;
+#[allow(non_upper_case_globals)] pub const Floats: Floats = NativeOps::DEFAULT;
 
 impl<F: Float, const FUSED: bool> Ops<F> for NativeOps<FUSED> {
     type V = F;
