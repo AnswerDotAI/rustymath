@@ -1,9 +1,6 @@
 """Writes rustymath's reference results with mpmath. Run it from the repository's root as `python testdata/references.py`.
 
-It adds the correctly rounded f64 result to each line of `core-math.txt`. It writes `mpmath.txt`: samples of the special functions,
-which Rust's standard library lacks, with their correctly rounded f64 results, and the IEEE results of their special inputs. An input
-that is zero, infinite or NaN takes NumPy's result, which follows C99's Annex F. It also writes `complex.txt`: samples of the complex
-functions, with the real and imaginary parts of each result correctly rounded to f64."""
+It adds the correctly rounded f64 result to each line of `core-math.txt`. It writes `mpmath.txt`: samples of the special functions, which Rust's standard library lacks, with their correctly rounded f64 results, and the IEEE results of their special inputs. An input that is zero, infinite or NaN takes NumPy's result, which follows C99's Annex F. It also writes `complex.txt`: samples of the complex functions, with the real and imaginary parts of each result correctly rounded to f64."""
 import math, random
 from pathlib import Path
 import mpmath as mp
