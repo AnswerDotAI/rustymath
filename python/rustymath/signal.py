@@ -1,4 +1,6 @@
 "Correlation and convolution along an array's leading axes, and overlap-add, which adds frames back where their windows were read."
+# - title: Correlation and convolution
+
 from . import _core
 from ._core import add, multiply, overlap_add
 from ._naming import _binary_function

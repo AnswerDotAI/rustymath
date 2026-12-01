@@ -10,6 +10,8 @@ The functions get their points as rustymath arrays. A float32 or float16 start, 
 
 Docs: https://answerdotai.github.io/rustymath/optimize.html.md
 """
+# - title: Optimization and iterative solves
+
 from typing import NamedTuple
 from math import inf
 from ._core import Array, optimize as _o

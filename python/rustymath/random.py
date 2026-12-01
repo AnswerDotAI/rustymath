@@ -1,4 +1,6 @@
 """Persistent random generators. Rust owns the RNG and bulk samplers; Python composes the conveniences."""
+# - title: Random generators
+
 from operator import index
 from . import _core
 

@@ -1,14 +1,28 @@
-name: Deploy to GitHub Pages
-
-on:
+name: Docs
+'on':
   push:
     branches:
-      - main
+    - main
   workflow_dispatch:
-
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
 jobs:
   deploy:
-    name: Deploy to GitHub Pages
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.docs.outputs.page_url }}
     steps:
-    - uses: AnswerDotAI/workflows/quarto-ghp3@master
+    - id: docs
+      uses: AnswerDotAI/workflows/ship-docs@master
+      with:
+        rust: 'true'
+        r2-url: ${{ secrets.SCCACHE_R2 }}
+        install: |-
+          uv pip install --system --config-settings-package rustymath:metadata-only=1 -e . fastws-cli
+          cargo develop

@@ -1,4 +1,6 @@
 """Numeric and character search, stable sorting and grouping. Sorts and insertion searches compare exactly: signed zeros compare equal, and every NaN comes after positive infinity. Matching and classification compare exactly; the Mathish namespace compares f64/complex128 tolerantly. Sorts use the last axis by default. Explicit `axis=None` flattens the input."""
+# - title: Search, sorting and grouping
+
 from typing import NamedTuple
 from . import _core
 from ._core import Array, index, isin, sort, argsort, partition, argpartition, argmin, argmax, median, quantile

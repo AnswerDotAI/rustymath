@@ -13,8 +13,8 @@ authors = [{name = "Jeremy Howard", email = "github@jhoward.fastmail.fm"}]
 classifiers = ["Programming Language :: Rust", "Programming Language :: Python :: Implementation :: CPython"]
 
 [project.optional-dependencies]
-test = ["fastws-cli>=0.0.42", "pytest", "pytest-timeout", "nbdev[exec]>=3.3.32", "numpy", "pandas", "scipy"]
-dev = ["fastship>=0.0.11", "maturin>=1.0,<2.0", "rustymath[test]"]
+test = ["fastws-cli>=0.0.42", "pytest", "pytest-timeout", "fastship", "numpy", "pandas", "scipy"]
+dev = ["maturin>=1.0,<2.0", "rustymath[test]"]
 
 [project.urls]
 Homepage = "https://github.com/AnswerDotAI/rustymath"
@@ -27,7 +27,20 @@ dev-profile = "release"
 
 [tool.fastship]
 branch = "main"
+to-meta = ["export"]
+lib-path = "python/rustymath"
+math = "dollars"
+title = "rustymath"
+site-url = "https://answerdotai.github.io/rustymath"
+description = "Maths in plain Rust, from fast f16, f32 and f64 functions to exact rationals."
+open-graph = true
+twitter-card = true
+toc = true
 
+[[tool.fastship.tools]]
+icon = "github"
+href = "https://github.com/AnswerDotAI/rustymath"
+label = "GitHub"
 [tool.maturin]
 manifest-path = "py/Cargo.toml"
 python-source = "python"
@@ -44,7 +57,3 @@ testpaths = ["tests"]
 session_timeout = 30
 addopts = "-p timeout"
 
-[tool.nbdev]
-to_meta = ["export"]
-lib_path = "python/rustymath"
-put_version_in_init = false

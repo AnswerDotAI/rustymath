@@ -1,4 +1,6 @@
 """Compact array constructors and dtype facts from the shared Rust core."""
+# - title: Array creation and dtypes
+
 from collections import namedtuple
 from . import _core
 from ._core import arange, linspace, logspace, issubdtype, result_type

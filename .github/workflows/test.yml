@@ -20,7 +20,6 @@ jobs:
         with:
           r2-url: ${{ secrets.SCCACHE_R2 }}
       - uses: AnswerDotAI/workflows/setup-uv@master
-      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: uv pip install --system --config-settings-package rustymath:metadata-only=1 -e '.[test]'
@@ -28,5 +27,5 @@ jobs:
       - run: cargo nextest run --cargo-profile release -E 'not binary(speed)'
       - run: pytest -q --ignore=tests/test_speed.py
         if: ${{ !cancelled() }}
-      - run: nbdev-test
+      - run: ship-test ship
         if: ${{ !cancelled() }}

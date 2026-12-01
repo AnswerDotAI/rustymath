@@ -4,7 +4,7 @@ Rustymath provides fast elementary and special functions, statistics, searching 
 
 The Python package needs no NumPy. Its eager operations use the same broadcasting, selection and tolerant-comparison rules as the shared Rust core. For richer array notation, operators and fusion, use BasedPL.
 
-Float functions give results within four units in the last place (ulps) of the correctly rounded result, apart from [documented exceptions](accuracy.qmd). Rustymath prioritizes speed over last-bit agreement and reproducibility.
+Float functions give results within four units in the last place (ulps) of the correctly rounded result, apart from [documented exceptions](accuracy.md). Rustymath prioritizes speed over last-bit agreement and reproducibility.
 
 [Arrays and indexing](https://answerdotai.github.io/rustymath/arrays.html) covers construction, dtypes, selection, reshaping, axis names, keys and interoperability.
 
@@ -20,11 +20,9 @@ Float functions give results within four units in the last place (ulps) of the c
 
 [Polynomials, exact arithmetic and number theory](https://answerdotai.github.io/rustymath/exact.html) includes rational matrix solves and calculations with `fractions.Fraction`.
 
-The Rust page's [Accuracy and speed](https://answerdotai.github.io/rustymath/rust.html#accuracy-and-speed) section compares each function's speed with the version in Rust's standard library. It also explains how the 4-ulp bound holds for `f16`, with and without fused multiply-add, and for `pow` and `root`.
+The Rust page's [Accuracy and speed](https://answerdotai.github.io/rustymath/rust.html#accuracy-and-speed) section compares each function's speed with the version in Rust's standard library. It also explains how the 4-ulp bound holds for `f16`, with and without fused multiply-add, and for `pow` and `root`."""
 
-Modules:
-
-- `rustymath.optimize`: Minimizing a function of several variables, and solving equations, nonlinear or linear, with SciPy's names. The searches run in Rust and call the Python functions at each point."""
+# - title: Top-level API
 
 import sys
 from . import _core, linalg, polynomial, exact, integer, search, optimize, random

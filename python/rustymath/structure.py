@@ -1,4 +1,6 @@
 """Conveniences over shared selection and compact array construction. Axis selectors are independent; broadcasting aligns from the front."""
+# - title: Array structure and diagonals
+
 from operator import index
 from . import _core
 from ._core import diagonal, broadcast_to

@@ -1,4 +1,6 @@
 """Exact rational arithmetic on integers and fractions.Fraction. Arguments are integers, Fractions, nested lists of them, or arrays of integers. Results are Fractions, in nested lists for arrays. Elementwise functions pair their arguments' axes from the front, as rustymath broadcasts. Matrix functions take one matrix, not stacks."""
+# - title: Exact rational arithmetic
+
 from ._core import exact as _exact
 from .linalg import Echelon
 
