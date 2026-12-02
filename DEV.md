@@ -21,15 +21,15 @@ pytest -q
 
 RUSTYMATH_COSTS=1 cargo test --release --test speed
 RUSTYMATH_COSTS=1 pytest -q tests/test_speed.py
-nbdev-test
-nbdev-preview
+ship-test
+ship-preview
 ```
 
 Use `cargo develop` to rebuild and install the Python extension after Rust changes. `cargo develop` builds the `release` profile, which development, tests and timings all use. Bare `cargo test` uses Cargo's built-in `test` profile, which has `release`'s settings but builds again; pass `--release`. Cargo tests compile missing code but do not install it. An already-running Python process retains its loaded extension. `cargo nextest run --cargo-profile release` runs each test in its own process and every test binary at once. `.config/nextest.toml` reports a test as slow at 5 s, stops it at 30 s, and runs `speed` last with nothing beside it. Its `untimed` and `speed` profiles split the speed test from the rest.
 
 `cargo nextest run --cargo-profile release` and `pytest -q` include the speed tests, `tests/speed.rs` and `tests/test_speed.py`. Ordinary speed test runs time each case on one thread, alongside builds and other tests, while holding the timing lock in shared mode. They also check each case's recorded counts of instructions and allocated bytes for each item, which don't depend on what else the machine runs. A case over its budget is timed again if the test can acquire the timing lock exclusively. If another process holds the lock, the case is reported `unconfirmed` without failing. `RUSTYMATH_COSTS=1` makes either test a calibration run, as "Speed measurements" describes. Use one test binary for a focused check. Run `pytest -q` at the end of a piece of work. Before reporting a failure in untouched code, rebuild with the same profile and rerun it. Builds have no execution timeout. Use the documented managed runners with a 30-second test execution budget. Cargo serializes builds in the same target directory.
 
-Before a stage's closing review and before a release, run the checks that CI runs, as CI runs them: `cargo develop`, `cargo nextest run --cargo-profile release`, `pytest -q` and `nbdev-test`. Then run both speed tests as calibration runs, with `RUSTYMATH_COSTS=1`, which CI doesn't run. Then run `bpl-tests target_builds /tmp/<prefix>_wasm` in basedpl. It builds this crate for Linux x86-64 and wasm32 as basedpl links it, with basedpl's wasm32 flags. basedpl's DEV.md describes it beside basedpl's own full checks.
+Before a stage's closing review and before a release, run the checks that CI runs, as CI runs them: `cargo develop`, `cargo nextest run --cargo-profile release`, `pytest -q` and `ship-test ship`. Then run both speed tests as calibration runs, with `RUSTYMATH_COSTS=1`, which CI doesn't run. Then run `bpl-tests target_builds /tmp/<prefix>_wasm` in basedpl. It builds this crate for Linux x86-64 and wasm32 as basedpl links it, with basedpl's wasm32 flags. basedpl's DEV.md describes it beside basedpl's own full checks.
 
 For isolated or concurrent work across any harness (Antigravity, Claude Code, or Codex), create a git worktree under `~/aai-ws/.worktrees/rustymath-<task>` (`fastgit.Git('.').worktree('add', '../.worktrees/rustymath-<task>', '-b', '<branch>')`; gitignored, automatically inherits `~/aai-ws/.cargo/config.toml` and `sccache`). Each worktree compiles into its own `<wt>/target/`. Run `cargo develop --local` inside the worktree to install `_core*.so` into `<wt>/python/rustymath/` without touching the shared `.venv`, then test in isolation with `PYTHONPATH=<wt>/python pytest -q` (or pass `build='<wt>/python'` to `basedpl.bpltests.pytest_costs` / `run_pytest`). Run plain `cargo develop` only in the main checkout after merging. Use `tokei` for code line counts and `git bisect run` for regression bisection.
 
