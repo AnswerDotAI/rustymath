@@ -56,11 +56,16 @@ def minimize(
     vectorized=False # Whether `fun` takes points as the columns of a 2-D array and returns one value for each, as SciPy's `differential_evolution` calls it
 ):
     "The minimum of `fun` from `x0`, as an `OptimizeResult`"
-    limits = None if bounds is None else ([-inf if lo is None else lo for lo, _ in bounds], [inf if hi is None else hi for _, hi in bounds])
+    if bounds is not None:
+        lower, upper = [], []
+        for lo, hi in bounds:
+            lower.append(-inf if lo is None else lo)
+            upper.append(inf if hi is None else hi)
+        bounds = lower, upper
     options = dict(options or {})
     maxfev, popsize, seed = options.pop('maxfev', None), options.pop('popsize', None), options.pop('seed', 0)
     if options: raise TypeError(f"minimize has no option {', '.join(options)}")
-    return OptimizeResult(*_o.minimize(fun, x0, method, jac, limits, tol, maxfev, popsize, seed, vectorized))
+    return OptimizeResult(*_o.minimize(fun, x0, method, jac, bounds, tol, maxfev, popsize, seed, vectorized))
 
 def root_scalar(
     f, # Function of a float that returns a float

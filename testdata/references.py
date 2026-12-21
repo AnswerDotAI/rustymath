@@ -24,18 +24,17 @@ def f64(v):
     try: return math.ldexp(n, q)
     except OverflowError: return math.copysign(inf, v)
 
-def show(x):
-    "`x` as Rust parses it back exactly."
-    return 'NaN' if math.isnan(x) else ('inf' if x > 0 else '-inf') if math.isinf(x) else repr(x)
+def row(name, *xs):
+    "One row of inputs and results, as Rust parses them back exactly."
+    return ' '.join([name, *('NaN' if math.isnan(x) else repr(x) for x in xs)])
 
 def special(*xs): return any(x == 0 or not math.isfinite(x) for x in xs)
 
-def guarded(f):
-    "`f`, giving NaN where mpmath raises: at poles and outside a function's domain."
-    def g(*xs):
-        try: return f(*xs)
-        except (ValueError, ZeroDivisionError): return nan
-    return g
+def real_exact(f, *xs):
+    "Round to f64, giving NaN where mpmath raises at poles or outside a function's domain."
+    try: value = f(*map(mp.mpf, xs))
+    except (ValueError, ZeroDivisionError): return nan
+    return f64(value)
 
 def cbrt(x): return mp.sign(x) * mp.cbrt(abs(x))
 
@@ -48,22 +47,20 @@ ELEMENTARY = dict(
     atanh=(mp.atanh, np.arctanh), cbrt=(cbrt, np.cbrt), pow=(mp.power, np.power), hypot=(mp.hypot, np.hypot),
 )
 
-def result(name, xs):
-    exact, ieee = ELEMENTARY[name]
-    if special(*xs):
-        with np.errstate(all='ignore'): return float(ieee(*xs))
-    return f64(guarded(exact)(*map(mp.mpf, xs)))
-
 def core_math():
     "Rewrites each data line of core-math.txt as its name, its inputs and their correctly rounded result."
-    path = HERE/'core-math.txt'
-    out = []
-    for line in path.read_text().splitlines():
-        if line.startswith('#'): out.append(line); continue
+    def update(line):
+        if line.startswith('#'): return line
         name, *fields = line.split()
-        xs = [float(f) for f in fields[:2 if name in ('pow', 'hypot') else 1]]
-        out.append(' '.join([name, *map(show, xs), show(result(name, xs))]))
-    path.write_text('\n'.join(out) + '\n')
+        exact, ieee = ELEMENTARY[name]
+        xs = [float(f) for f in fields[:ieee.nin]]
+        if special(*xs):
+            with np.errstate(all='ignore'): y = float(ieee(*xs))
+        else: y = real_exact(exact, *xs)
+        return row(name, *xs, y)
+
+    path = HERE/'core-math.txt'
+    path.write_text('\n'.join(map(update, path.read_text().splitlines())) + '\n')
 
 def erfcinv(q):
     "erfc⁻¹(q), as erf⁻¹(1 - q) with enough precision that 1 - q keeps q's digits."
@@ -137,8 +134,8 @@ def special_functions():
             '# IEEE results of special inputs. Each line is a function name, its inputs and its result.']
     for name, (f, ranges, extra) in UNARY.items():
         rng = random.Random(name)
-        rows += [f'{name} {show(x)} {show(y)}' for x, y in SPECIAL[name]]
-        rows += [f'{name} {show(x)} {show(f64(guarded(f)(mp.mpf(x))))}' for x in inputs(rng, ranges, extra) if not special(x)]
+        rows += [row(name, x, y) for x, y in SPECIAL[name]]
+        rows += [row(name, x, real_exact(f, x)) for x in inputs(rng, ranges, extra) if not special(x)]
     # A `range` gives whole numbers, as polygamma's order. Other ranges give floats at both widths.
     draw = lambda rng, r: float(rng.choice(r)) if isinstance(r, range) else narrow(rng.uniform(*r))
     for name, (f, sets) in {**INCOMPLETE, **PAIRS}.items():
@@ -146,7 +143,7 @@ def special_functions():
         for ranges in sets:
             for _ in range(SAMPLES):
                 xs = [draw(rng, r) for r in ranges]
-                if not special(*xs): rows.append(' '.join([name, *map(show, xs), show(f64(guarded(f)(*map(mp.mpf, xs))))]))
+                if not special(*xs): rows.append(row(name, *xs, real_exact(f, *xs)))
     (HERE/'mpmath.txt').write_text('\n'.join(rows) + '\n')
 
 # Each complex function: mpmath's version, and the boxes its samples come from. A box gives, for each argument in turn, a range for
@@ -184,21 +181,15 @@ COMPLEX_SAMPLES = 128
 
 def args(rng, box):
     "`COMPLEX_SAMPLES` lists of complex arguments from `box`. In every other list, both parts of each argument round to f32, where they fit."
-    out = []
     for k in range(COMPLEX_SAMPLES):
-        zs, i = [], 0
-        while i < len(box):
-            if box[i][0] == 'e':
-                _, lo, hi = box[i]
+        ranges, zs = iter(box), []
+        for r in ranges:
+            if r[0] == 'e':
                 t = rng.uniform(-math.pi, math.pi)
-                zs.append(10 ** rng.uniform(lo, hi) * complex(math.cos(t), math.sin(t)))
-                i += 1
-            else:
-                zs.append(complex(rng.uniform(*box[i]), rng.uniform(*box[i + 1])))
-                i += 2
-        if k % 2: zs = [complex(narrow(z.real), narrow(z.imag)) for z in zs]
-        out.append(zs)
-    return out
+                z = 10 ** rng.uniform(*r[1:]) * complex(math.cos(t), math.sin(t))
+            else: z = complex(rng.uniform(*r), rng.uniform(*next(ranges)))
+            zs.append(complex(narrow(z.real), narrow(z.imag)) if k % 2 else z)
+        yield zs
 
 def complex_parts(v):
     "The real and imaginary parts of `v`, each rounded to the nearest f64."
@@ -221,7 +212,7 @@ def complex_functions():
             for zs in args(rng, box):
                 try: r = complex_exact(f, zs)
                 except (ValueError, ZeroDivisionError): r = (nan, nan)
-                rows.append(' '.join([name, *(show(p) for z in zs for p in (z.real, z.imag)), *map(show, r)]))
+                rows.append(row(name, *(p for z in zs for p in (z.real, z.imag)), *r))
     (HERE/'complex.txt').write_text('\n'.join(rows) + '\n')
 
 if __name__ == '__main__':

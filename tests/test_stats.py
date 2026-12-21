@@ -29,7 +29,7 @@ def test_statistical_reductions(threads):
                 if axis == () and ddof: continue
                 assert np.allclose(rm.var(a, axis, ddof), np.var(reference, axis=axis, ddof=ddof), rtol=2e-5, atol=2e-6), (dtype, axis)
         assert np.allclose(rm.std(a, axis=1), np.std(reference, axis=1), rtol=2e-5, atol=2e-6)
-        assert rm.mean(a, axis=0).dtype == ('complex64' if dtype == np.complex64 else 'complex128' if dtype == np.complex128 else 'float64' if dtype == np.float64 else 'float32')
+        assert rm.mean(a, axis=0).dtype == reference.dtype.name
     a = rm.array([[1., 2., 3.], [4., 5., 6.]])
     a.names = ('row', 'column')
     assert a.mean(axis='column').tolist() == [2., 5.] and a.mean(axis='row').names == ('column',)

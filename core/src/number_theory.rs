@@ -454,8 +454,7 @@ pub struct Primes {
     /// The bits to skip in the first segment, which stand for numbers below the start.
     skip: usize,
     /// The primes from 11 to below `limit`, which sieve every segment below `limit²`.
-    sieving: Vec<u64>,
-    limit: u64,
+    sieving: Vec<u64>, limit: u64,
     /// The bytes of the next segment.
     size: usize,
     /// How many of `WHEEL`'s primes have been given or skipped.
