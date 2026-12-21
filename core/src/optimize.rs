@@ -971,12 +971,9 @@ impl<F: Native, M: Mapping<F>> Mapping<F> for Affine<'_, F, M> {
 struct Products<'a, F, M> {
     a: &'a mut M,
     /// The point at which `vjp` gives the transpose's products.
-    at: &'a [F],
-    normal: bool,
+    at: &'a [F], normal: bool,
     /// The matrix's product inside a product with AᵀA.
-    inner: Vec<F>,
-    products: usize,
-    limit: usize,
+    inner: Vec<F>, products: usize, limit: usize,
 }
 
 impl<F: Native, M: Mapping<F>> Products<'_, F, M> {

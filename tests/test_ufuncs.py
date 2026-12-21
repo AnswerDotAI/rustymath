@@ -249,11 +249,10 @@ def test_minmax_and_truth_table_scan():
         table = np.array([(bits >> k) & 1 for k in range(4)], dtype=bool).reshape(2, 2)
         for axis in [0, 1]:
             for start in [None, True]:
-                want = np.moveaxis(b, axis, -1).copy()
-                for row in want:
-                    if start is not None: row[0] = table[int(start), int(row[0])]
-                    for i in range(1, len(row)): row[i] = table[int(row[i - 1]), int(row[i])]
-                assert np.array_equal(rm.logical_scan(b, table.tolist(), axis=axis, start=start), np.moveaxis(want, -1, axis))
+                want = np.moveaxis(b, axis, 0).astype(int)
+                if start is not None: want[0] = table[int(start), want[0]]
+                for i in range(1, len(want)): want[i] = table[want[i - 1], want[i]]
+                assert np.array_equal(rm.logical_scan(b, table.tolist(), axis=axis, start=start), np.moveaxis(want, 0, axis))
     # With no axis, the scan runs along the flattened array.
     xor = [[False, True], [True, False]]
     assert rm.logical_scan(b, xor).tolist() == np.logical_xor.accumulate(b.ravel()).tolist()

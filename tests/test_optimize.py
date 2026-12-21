@@ -11,7 +11,7 @@ def test_minimize():
     assert minimize(rosen, [-1.2, 1], jac=rosen_grad).nfev < 100
     r = minimize(rosen, np.array([-1.2, 1], np.float32))
     assert r.x.dtype == 'float32' and np.allclose(r.x, 1, atol=1e-2)
-    assert np.allclose(minimize(rosen, [0.5, 0.5], bounds=[(None, 0.8), (0, None)]).x, [0.8, 0.64], atol=1e-6)
+    assert np.allclose(minimize(rosen, [0.5, 0.5], bounds=zip([None, 0], [0.8, None])).x, [0.8, 0.64], atol=1e-6)
     shapes = []
     def columns(x): shapes.append(x.shape); return rosen(x)
     r = minimize(columns, [0, 0], method='differential-evolution', bounds=[(-2, 2)]*2, options=dict(popsize=10, seed=1), vectorized=True)

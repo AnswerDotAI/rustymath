@@ -604,8 +604,7 @@ pub fn grouped(groups: &[usize], n: usize) -> Groups { grouped_by(groups, n, |g|
 #[derive(Clone, Debug, PartialEq)]
 pub struct Groups {
     /// The number of positions in each group.
-    pub sizes: Vec<usize>,
-    buffers: Vec<Vec<u32>>,
+    pub sizes: Vec<usize>, buffers: Vec<Vec<u32>>,
 }
 
 impl Groups {
