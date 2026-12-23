@@ -413,6 +413,8 @@ pub enum Items<'a> { Borrowed(View<'a>), Owned(Buffer) }
 impl<'a> Items<'a> {
     pub fn view(&self) -> View<'_> { match self { Self::Borrowed(v) => *v, Self::Owned(b) => b.view() } }
     pub fn of<T: Element>(&self) -> &[T] { T::of(self.view()).expect("items at their own element type") }
+    /// These items in a buffer of their own, copied only where they're borrowed.
+    pub fn into_buffer(self) -> Buffer { match self { Self::Owned(b) => b, Self::Borrowed(v) => Buffer::copied(v, 0..v.len()) } }
     /// Unpacks typed items, without allocating or converting again.
     pub fn items<T: Element>(self) -> Cow<'a, [T]> {
         match self {

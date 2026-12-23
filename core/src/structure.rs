@@ -474,6 +474,7 @@ pub fn position_recipe<F: Float, O: crate::recipe::Ops<F> + ?Sized>(o: &O, value
     let valid = o.and(o.not(o.integer_compare(Cmp::Less, position, zero)), o.integer_compare(Cmp::Less, position, limit));
     (position, valid)
 }
+#[inline]
 pub(crate) fn counted_back(i: i64, size: usize) -> usize {
     let ops = crate::recipe::IntegerOps::<i64>::new(crate::domain::Variant::checked(crate::buffer::DType::Integer(crate::buffer::Width::I64)));
     position_recipe::<f64, _>(&ops, i as u64, size as i64).0 as usize
@@ -1018,48 +1019,50 @@ impl Slide {
         let moves: Vec<usize> = walk.steps.iter().zip(&walk.along).map(|(s, a)| match (s, a) {
             (Steps::Stride { step, .. }, Some(a)) => *step as usize / walk.strides[*a], _ => 0
         }).collect();
-        // Each fold's source axis, the first row and number of rows that it reads along that axis, the positions between its windows' starts, and its width. A source axis before the fold's means the fold reads every row of its axis.
-        let mut lanes = axes.iter().map(|&k| {
-            let (q, width) = (walk.along[k]?, shape[k]);
-            if width < 2 || moves[k] != 1 || walk.walking(q).count() < 2 { return None; }
-            let others: Vec<usize> = walk.walking(q).filter(|&r| r != k).map(|r| moves[r]).collect();
-            let every = if others.iter().all(|&m| m == 1) { 1 } else if others.iter().all(|&m| m % width == 0) { width } else { return None; };
-            let (first, read) = &reads[q];
-            let len = 1 + read.iter().map(|&[n, m]| (n - 1) * m).sum::<usize>();
-            let (lo, len) = if crate::layout::count(&source[..q]) == 1 { (*first, len) } else { (0, source[q]) };
-            ((first - lo) % every == 0 && len % every == 0).then_some([q, lo, len, every, width])
-        }).collect::<Option<Vec<_>>>()?;
-        lanes.sort_unstable();
         let count = |range: std::ops::Range<usize>| crate::layout::count(&source[range]);
-        let (region, dims) = match lanes[..] {
-            [[q, lo, len, every, width]] => {
-                let (outer, inner) = (count(0..q), walk.strides[q]);
-                let region = if outer == 1 { lo * inner..(lo + len) * inner } else { 0..count(0..source.len()) };
+        /// A fold along source axis `axis`: the first row and the number of rows that it reads there, the positions between its windows' starts, and their width.
+        struct Fold { axis: usize, first: usize, len: usize, every: usize, width: usize }
+        let mut folds = axes.iter().map(|&k| {
+                let (axis, width) = (walk.along[k]?, shape[k]);
+                if width < 2 || moves[k] != 1 || walk.walking(axis).count() < 2 { return None; }
+                let others: Vec<usize> = walk.walking(axis).filter(|&r| r != k).map(|r| moves[r]).collect();
+                let every = if others.iter().all(|&m| m == 1) { 1 } else if others.iter().all(|&m| m % width == 0) { width } else { return None; };
+                let (start, read) = &reads[axis];
+                let len = 1 + read.iter().map(|&[n, m]| (n - 1) * m).sum::<usize>();
+                // A source axis before the fold's means that the fold reads every row of its axis.
+                let (first, len) = if count(0..axis) == 1 { (*start, len) } else { (0, source[axis]) };
+                ((start - first) % every == 0 && len % every == 0).then_some(Fold { axis, first, len, every, width })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        folds.sort_unstable_by_key(|f| f.axis);
+        let (region, dims) = match &folds[..] {
+            &[Fold { axis, first, len, every, width }] => {
+                let (outer, inner) = (count(0..axis), walk.strides[axis]);
+                let region = if outer == 1 { first * inner..(first + len) * inner } else { 0..count(0..source.len()) };
                 (region, if every == 1 { vec![outer, len, inner] } else { vec![outer * len / width, width, inner] })
             }
-            [[q1, lo1, len1, ..], [q2, lo2, len2, ..]] => {
-                let whole = lo1 == 0 && lo2 == 0 && len1 == source[q1] && len2 == source[q2];
-                if q1 == q2 || !whole { return None; }
-                let dims = vec![count(0..q1), source[q1], count(q1 + 1..q2), source[q2], count(q2 + 1..source.len())];
+            [a, b] => {
+                if a.axis == b.axis || folds.iter().any(|f| f.first != 0 || f.len != source[f.axis]) { return None; }
+                let dims = vec![count(0..a.axis), a.len, count(a.axis + 1..b.axis), b.len, count(b.axis + 1..source.len())];
                 if dims[4] < 2 { return None; }
                 (0..count(0..source.len()), dims)
             }
             _ => return None,
         };
         let mut folded = source.to_vec();
-        for &[q, _, len, every, width] in &lanes { folded[q] = (len - width) / every + 1; }
+        for f in &folds { folded[f.axis] = (f.len - f.width) / f.every + 1; }
         let folded_strides = strides(&folded);
         let mut started = vec![false; folded.len()];
         // Each table moves by its axis's moves, in starts along a folded axis, and the first of them along each source axis starts where the copy does.
         let tables = (0..shape.len()).filter(|r| !axes.contains(r)).map(|r| match walk.along[r] {
             Some(a) => {
-                let (every, lo) = lanes.iter().find(|l| l[0] == a).map_or((1, 0), |l| (l[3], l[1]));
-                let start = if std::mem::replace(&mut started[a], true) { 0 } else { (reads[a].0 - lo) / every };
+                let (every, first) = folds.iter().find(|f| f.axis == a).map_or((1, 0), |f| (f.every, f.first));
+                let start = if std::mem::replace(&mut started[a], true) { 0 } else { (reads[a].0 - first) / every };
                 Steps::Stride { start: start * folded_strides[a], len: shape[r], step: (moves[r] / every * folded_strides[a]) as isize }
             }
             None => Steps::Stride { start: 0, len: shape[r], step: 0 },
         }).collect();
-        Some(Self { region, dims, widths: lanes.iter().map(|l| l[4]).collect(), every: lanes.iter().map(|l| l[3]).collect(), tables, walk })
+        Some(Self { region, dims, widths: folds.iter().map(|f| f.width).collect(), every: folds.iter().map(|f| f.every).collect(), tables, walk })
     }
 }
 
@@ -1140,26 +1143,33 @@ pub fn regrouped(layout: &Layout, shape: Vec<usize>, sources: &[Vec<usize>], nam
     Layout::from(shape).with_keys(keys)?.with_names(names)
 }
 
-/// The lengths of `left` and `right` joined along `axis`: their lengths along it added. They must have the same rank, and the same lengths on their other axes.
-pub fn catenated(left: &[usize], right: &[usize], axis: usize) -> Result<Vec<usize>, Error> {
-    let rank = left.len();
-    if right.len() != rank { return Err(Error::new(Kind::Rank, "catenate ranks differ")); }
-    if axis >= rank { return Err(Error::new(Kind::Domain, "catenate axis is outside result rank")); }
-    if (0..rank).any(|a| a != axis && left[a] != right[a]) { return Err(Error::new(Kind::Length, "catenate frames differ")); }
-    let mut shape = left.to_vec();
-    shape[axis] = left[axis].saturating_add(right[axis]);
-    Ok(shape)
-}
-
-/// The layout of `left` and `right` joined along `axis`, with the lengths that `catenated` gives. The joined axis has both sides' keys, with no key where a side has none, and each other axis has either side's keys. A name survives where both sides agree.
-pub fn catenate(left: &Layout, right: &Layout, axis: usize) -> Result<Layout, Error> {
-    let shape = catenated(left.shape(), right.shape(), axis)?;
+/// `parts` joined along `axis`: the layout, with their lengths along it added, and for each part the steps that read its items in the layout's key order, or `None` where they lie in that order already. The joined axis has every part's keys, with no key where a part has none. Each other axis has the keys of the first part with any there, and the other keyed parts need the same keys, in any order. A name survives where the parts agree. The parts must have the same rank, and the same lengths on their other axes.
+pub fn catenate(parts: &[&Layout], axis: usize) -> Result<(Layout, Vec<Option<Vec<Steps>>>), Error> {
+    let Some(first) = parts.first() else { return Err(Error::new(Kind::Length, "catenate needs an array")) };
+    let (mut shape, mut keys) = (first.shape().to_vec(), Vec::new());
+    if parts.iter().any(|p| p.shape().len() != shape.len()) { return Err(Error::new(Kind::Rank, "catenate ranks differ")); }
+    if axis >= shape.len() { return Err(Error::new(Kind::Domain, "catenate axis is outside result rank")); }
+    if (0..shape.len()).any(|a| a != axis && parts.iter().any(|p| p.shape()[a] != shape[a])) { return Err(Error::new(Kind::Length, "catenate frames differ")); }
+    shape[axis] = parts.iter().fold(0, |n, p| n.saturating_add(p.shape()[axis]));
     generated_len(&shape)?;
-    let names = |k: Option<&Arc<Keys>>, n: usize| k.map_or_else(|| vec![None; n], |k| k.names().to_vec());
-    let keys = (0..shape.len()).map(|a| match (left.keys(a), right.keys(a)) {
-        (x, y) if a != axis => Ok(x.or(y).cloned()), (None, None) => Ok(None),
-        (x, y) => Keys::partial([names(x, left.shape()[a]), names(y, right.shape()[a])].concat()).map(Some)
-    }).collect::<Result<_, Error>>()?;
-    let names = (0..shape.len()).map(|a| agreed([left.name(a), right.name(a)])).collect();
-    Ok(Layout::from(shape).with_keys(keys)?.inherit_names(names))
+    let mut orders = vec![None; parts.len()];
+    for a in 0..shape.len() {
+        let mut found = parts.iter().find_map(|p| p.keys(a)).cloned();
+        if let Some(wanted) = &found {
+            if a == axis {
+                let joined = parts.iter().flat_map(|p| p.keys(a).map_or_else(|| vec![None; p.shape()[a]], |k| k.names().to_vec()));
+                found = Some(Keys::partial(joined.collect())?);
+            } else {
+                for (part, order) in parts.iter().zip(&mut orders) {
+                    let Some(held) = part.keys(a).filter(|k| *k != wanted) else { continue };
+                    let positions = held.positions(wanted, false).map_err(|_| Error::new(Kind::Length, "catenate axis keys differ"))?;
+                    let steps: &mut Vec<_> = order.get_or_insert_with(|| Steps::row_major(part.shape(), 1, 0).collect());
+                    steps[a] = Steps::table(positions).scaled(strides(part.shape())[a]);
+                }
+            }
+        }
+        keys.push(found);
+    }
+    let names = (0..shape.len()).map(|a| agreed(parts.iter().map(|p| p.name(a)))).collect();
+    Ok((Layout::from(shape).with_keys(keys)?.inherit_names(names), orders))
 }

@@ -118,6 +118,19 @@ def test_join_split_repeat_and_padding(a):
     assert rm.take(a, [1, 0], axis=0).tolist() == [[3, 4], [1, 2]] and rm.take(a, [-1]).tolist() == [4]
     assert rm.roll(a, 1, axis=1).tolist() == [[2, 1], [4, 3]] and rm.flip(a).tolist() == [[4, 3], [2, 1]]
 
+def test_joined_names():
+    "An axis keeps its name only where every joined array agrees on it."
+    parts = [rm.array([[1, 2]], names=('r', name)) for name in 'abc']
+    assert rm.concatenate(parts).names == ('r', None)
+
+def test_joined_keys():
+    "Arrays with the same keys in another order join under the first array's keys."
+    a, b = rm.array([[1, 2], [3, 4]], keys=(['x', 'y'], None)), rm.array([[5], [6]], keys=(['y', 'x'], None))
+    joined = rm.concatenate([a, b, [[7], [8]]], axis=1)
+    assert joined.tolist() == [[1, 2, 6, 7], [3, 4, 5, 8]] and joined.keys == (('x', 'y'), None)
+    assert rm.stack([a[:, 0], b[:, 0]], axis=1).tolist() == [[1, 6], [3, 5]]
+    with pytest.raises(ValueError, match='keys differ'): rm.concatenate([a, rm.array([[5], [6]], keys=(['y', 'z'], None))], axis=1)
+
 def test_edge_modes_pad_take_and_windows():
     x = np.arange(5.)
     for mode, numpy_mode in (('clamp', 'edge'), ('wrap', 'wrap'), ('reflect', 'reflect'), ('symmetric', 'symmetric')):

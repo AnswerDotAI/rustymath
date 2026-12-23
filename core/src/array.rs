@@ -1,5 +1,5 @@
 //! Borrowed array storage, layouts and positional reads.
-use crate::agreement::{Binding, Mapping, Missing, Read, ReadPlan};
+use crate::agreement::{Agreement, Binding, Mapping, Missing, Read, ReadPlan};
 use crate::buffer::{Buffer, DType, Element, Items, View};
 use crate::error::{Error, Kind};
 use crate::layout::Layout;
@@ -53,4 +53,12 @@ impl<'a> ArrayView<'a> {
         Ok(Items::Owned(buffer))
     }
     pub fn items<T: Element>(&self) -> Result<Cow<'a, [T]>, Error> { Ok(self.cast(T::DTYPE)?.items()) }
+}
+
+impl Agreement {
+    /// The agreement's layout, then `views`, which all have its left layout, and `right`, each read over it.
+    pub fn read<'a>(self, views: &[ArrayView<'a>], right: &ArrayView<'a>) -> (Layout, Vec<ArrayView<'a>>) {
+        let views = views.iter().map(|v| v.remapped(self.left.clone(), self.len)).chain([right.remapped(self.right, self.len)]).collect();
+        (self.layout, views)
+    }
 }

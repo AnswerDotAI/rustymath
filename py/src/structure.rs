@@ -179,7 +179,7 @@ pub fn flip(py: Python<'_>, x: &Bound<'_, PyAny>, axis: Option<Axis>) -> PyResul
     planned(py, x, |layout| structure::select(layout, selectors, false))
 }
 
-/// Joins arrays along `axis`, the first by default. `axis=None` joins the flattened arrays.
+/// Joins arrays along `axis`, the first by default. `axis=None` joins the flattened arrays. On the other axes, the result has the first keyed array's keys, and arrays with the same keys in another order are reordered to match. Different keys raise a ValueError.
 #[pyfunction]
 #[pyo3(signature = (arrays, axis=crate::search::FIRST_AXIS), text_signature = "(arrays, axis=0)")]
 pub fn concatenate(py: Python<'_>, arrays: Vec<Bound<'_, PyAny>>, axis: Option<Axis>) -> PyResult<Array> {
