@@ -472,7 +472,8 @@ impl Primes {
     fn sieve(&mut self) {
         let lo = self.next.expect("sieving past u64::MAX");
         let len = self.size;
-        let hi = lo.saturating_add(30 * len as u64);
+        let next = lo.checked_add(30 * len as u64);
+        let hi = next.unwrap_or(u64::MAX);
         let root = hi.sqrt() + 1;
         if root > self.limit {
             self.limit = root.max(2 * self.limit);
@@ -496,11 +497,10 @@ impl Primes {
             }
         }
         if lo == 0 { bytes[0] &= !BIT[1]; for p in PRESIEVED { bytes[0] |= BIT[p as usize]; } }
-        let top = u64::MAX - lo;
-        if top < 30 * len as u64 {
+        if next.is_none() {
+            let top = u64::MAX - lo;
             for b in (top / 30) as usize..len { for (j, r) in RESIDUES.into_iter().enumerate() { if 30 * b as u64 + r > top { bytes[b] &= !(1 << j); } } }
         }
-        let next = lo.checked_add(30 * len as u64);
         (self.lo, self.next, self.at, self.skip, self.size) = (lo, next, self.skip, 0, (2 * len).min(BYTES));
     }
 

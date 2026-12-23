@@ -386,7 +386,7 @@ fn arrow<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], outer: &[usize]) -> 
         }
         true
     });
-    let mut s: Vec<R> = roots.iter().map(|r| r.0).collect();
+    let s: Vec<R> = roots.iter().map(|r| r.0).collect();
     let shifts: Vec<R> = roots.iter().map(|r| r.1).collect();
     let mus: Vec<R> = roots.iter().map(|r| r.2).collect();
     // Gu and Eisenstat's z: the vector for which the computed singular values are exact. Its singular vectors come out orthogonal.
@@ -408,16 +408,9 @@ fn arrow<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], outer: &[usize]) -> 
             true
         });
     }
-    let mut order: Vec<usize> = (0..actual).collect();
-    for i in 1..actual {
-        if s[i - 1] > s[i] {
-            s.swap(i - 1, i);
-            order.swap(i - 1, i);
-        }
-    }
-    let rank: Vec<usize> = crate::search::inverse_permutation(order.iter().copied());
-    let mut from = vec![0; n];
-    for k in 0..n { from[if k < actual { actual - rank[k] - 1 } else { k }] = k }
+    // The roots in descending order, then the zeros past `actual`. The roots come out ascending, but for neighbours that rounding swapped.
+    let mut from: Vec<usize> = (0..actual).rev().chain(actual..n).collect();
+    for i in (1..actual).rev() { if s[from[i - 1]] < s[from[i]] { from.swap(i - 1, i) } }
     let (mut ut, mut vt) = (vec![zero; (n + 1) * (n + 1)], vec![zero; n * n]);
     let unit = |x: &mut [R]| {
         let norm = x.iter().fold(zero, |s, &v| v.mla::<FUSED>(v, s)).sqrt();
@@ -440,6 +433,6 @@ fn arrow<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], outer: &[usize]) -> 
         });
     }
     ut[n * (n + 1) + n] = one;
-    for i in 0..n { d[i] = if i < actual { s[actual - i - 1] } else { s[i] } }
+    for (x, &k) in d.iter_mut().zip(&from) { *x = s[k] }
     (ut, vt)
 }

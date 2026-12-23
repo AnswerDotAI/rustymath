@@ -5,7 +5,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rustymath::agreement::Agreement;
 use rustymath::array::{Array as Core, ArrayView};
-use rustymath::buffer::{Buffer, ComplexWidth, DType, Element, FloatWidth, Items, View};
+use rustymath::buffer::{Buffer, ComplexWidth, DType, Element, FloatWidth, View};
 use rustymath::error::{Error, Kind};
 use rustymath::layout::{Lanes, Layout, position};
 use rustymath::linalg::Scalar;
@@ -77,25 +77,12 @@ fn call_dtype(call: &Call) -> DType {
 /// Conversion and wrapping surround one shared mapped execution, for every arity and kind.
 pub(crate) fn apply<'py>(
     py: Python<'py>, kernel: &rustymath::operation::Kernel, call: &Call, settings: rustymath::operation::Settings) -> PyResult<Bound<'py, PyAny>> {
-    let views: Vec<_> = call.args.iter().map(|a| a.view()).collect();
-    let (layout, inputs) = match views.as_slice() {
-        [x] => (x.layout().clone(), vec![x.clone()]),
-        [x, y] => {
-            let pair = Agreement::new(x.layout(), y.layout()).map_err(py_err)?;
-            let inputs = vec![x.remapped(pair.left, pair.len), y.remapped(pair.right, pair.len)];
-            (pair.layout, inputs)
-        }
-        [x, y, z] => {
-            let pair = Agreement::new(x.layout(), y.layout()).map_err(py_err)?;
-            let whole = Agreement::new(&pair.layout, z.layout()).map_err(py_err)?;
-            let inputs = vec![
-                x.remapped(pair.left, pair.len).remapped(whole.left.clone(), whole.len), y.remapped(pair.right, pair.len).remapped(whole.left, whole.len),
-                z.remapped(whole.right, whole.len),
-            ];
-            (whole.layout, inputs)
-        }
-        _ => return Err(PyValueError::new_err("an elementwise call needs one, two or three arguments")),
-    };
+    let first = call.args[0].view();
+    let (mut layout, mut inputs) = (first.layout().clone(), vec![first]);
+    for arg in &call.args[1..] {
+        let next = arg.view();
+        (layout, inputs) = Agreement::new(&layout, next.layout()).map_err(py_err)?.read(&inputs, &next);
+    }
     let mut buffer = Buffer::with_capacity(kernel.result_dtype(), layout.count());
     let reads: Vec<_> = inputs.iter().map(ArrayView::read).collect();
     released(py, || kernel.map(&reads, 0..layout.count(), settings, &mut buffer)).map_err(py_err)?;
@@ -137,11 +124,17 @@ pub(crate) fn along_axis(layout: Layout, len: usize, axis: Option<Axis>) -> PyRe
 fn scan<'py>(py: Python<'py>, function: &str, op: Op, x: &Bound<'py, PyAny>, axis: Option<Axis>, only: Option<&[DType]>) -> PyResult<Bound<'py, PyAny>> {
     let x = one(x)?;
     let view = x.view();
-    let (dims, layout, _) = along_axis(x.layout(), view.len(), axis)?;
     let kernel = select(function, op, None, view.dtype(), &[view.dtype(); 2], true, only)?;
-    let mut buffer = Buffer::with_capacity(kernel.scan_dtype(false), view.len());
-    released(py, || kernel.scan(dims, rustymath::reduce::Seed::Identity, rustymath::reduce::Direction::Left, settings(false), view.read(), &mut buffer))
-        .map_err(py_err)?;
+    scanned(py, &kernel, view, axis, None, false)
+}
+/// The running results of `kernel` along `axis` of `x`, or along the flattened `x` for None, from the scalar `start` where it's given.
+fn scanned<'py>(
+    py: Python<'py>, kernel: &rustymath::operation::Kernel, x: ArrayView<'_>, axis: Option<Axis>, start: Option<&ArrayView<'_>>, mode: bool
+) -> PyResult<Bound<'py, PyAny>> {
+    let (dims, layout, _) = along_axis(x.layout().clone(), x.len(), axis)?;
+    let seed = start.map_or(rustymath::reduce::Seed::Identity, |s| rustymath::reduce::Seed::Initial(s.read()));
+    let mut buffer = Buffer::with_capacity(kernel.scan_dtype(start.is_some()), x.len());
+    released(py, || kernel.scan(dims, seed, rustymath::reduce::Direction::Left, settings(mode), x.read(), &mut buffer)).map_err(py_err)?;
     give_items(py, layout, buffer, false)
 }
 
@@ -525,15 +518,11 @@ fn logical_scan<'py>(py: Python<'py>, x: &Bound<'py, PyAny>, table: [[bool; 2]; 
     let x = one(x)?;
     let input = x.view();
     if input.dtype() != DType::Boolean { return Err(missing("logical_scan", input.dtype())); }
-    let (dims, layout, _) = along_axis(x.layout(), input.len(), axis)?;
     let code = table.into_iter().flatten().enumerate().fold(0, |code, (i, bit)| code | (u8::from(bit) << i));
     let kernel = rustymath::operation::Kernel::new::<_, 2>(rustymath::Bitwise(code), rustymath::domain::Variant::checked(DType::Boolean));
     let start = start.map(|s| Buffer::Booleans(vec![s]));
     let start = start.as_ref().map(|s| ArrayView::compact(&Layout::EMPTY, s.view()));
-    let seed = start.as_ref().map_or(rustymath::reduce::Seed::Identity, |s| rustymath::reduce::Seed::Initial(s.read()));
-    let mut buffer = Buffer::with_capacity(kernel.scan_dtype(start.is_some()), 0);
-    released(py, || kernel.scan(dims, seed, rustymath::reduce::Direction::Left, settings(false), input.read(), &mut buffer)).map_err(py_err)?;
-    give_items(py, layout, buffer, false)
+    scanned(py, &kernel, input, axis, start.as_ref(), false)
 }
 
 #[pyfunction]
@@ -546,13 +535,9 @@ fn _accumulate<'py>(
     let start = call.args.get(1).map(|s| s.view());
     if start.as_ref().is_some_and(|s| !s.layout().shape().is_empty()) { return Err(PyValueError::new_err("start must be a scalar")); }
     let view = x.view();
-    let (dims, layout, _) = along_axis(x.layout(), view.len(), axis)?;
     let (function, mode) = function;
     let kernel = (native_binary(function)?.kernel)(view.dtype(), mode)?;
-    let seed = start.as_ref().map_or(rustymath::reduce::Seed::Identity, |s| rustymath::reduce::Seed::Initial(s.read()));
-    let mut buffer = Buffer::with_capacity(kernel.scan_dtype(start.is_some()), view.len());
-    released(py, || kernel.scan(dims, seed, rustymath::reduce::Direction::Left, settings(mode), view.read(), &mut buffer)).map_err(py_err)?;
-    give_items(py, layout, buffer, false)
+    scanned(py, &kernel, view, axis, start.as_ref(), mode)
 }
 
 /// The slopes of the native elementwise `function` at `args`, where it gave `value`: one array for a function of one argument, and a tuple of its partial derivatives for a function of two. Each comes from rustymath's recipe for the function ([`Slope`](rustymath::derivative::Slope)), which reads `value` where its formula needs the result, as tanh's slope is 1 - tanh².
@@ -612,11 +597,8 @@ fn _at<'py>(
     let mut args = convert(&[a, b])?.args.into_iter();
     let (a, b) = (args.next().expect("two arguments give two"), args.next().expect("two arguments give two"));
     let kernel = (native_binary(function)?.kernel)(a.view().dtype(), mode)?;
-    let mut out = if a.view().dtype() == kernel.result_dtype() { a.into_core()? } else {
-        let items = a.at(kernel.result_dtype())?;
-        let buffer = match items { Items::Owned(b) => b, Items::Borrowed(v) => Buffer::copied(v, 0..v.len()) };
-        Core::new(a.layout(), buffer).map_err(py_err)?
-    };
+    let mut out = if a.view().dtype() == kernel.result_dtype() { a.into_core()? }
+    else { Core::new(a.layout(), a.at(kernel.result_dtype())?.into_buffer()).map_err(py_err)? };
     let plan = crate::structure::selection(out.layout(), index)?;
     let b = b.into_core()?;
     released(py, || out.combine_at(&kernel, &plan, &b)).map_err(py_err)?;
@@ -773,20 +755,11 @@ pub(crate) fn round<'py>(py: Python<'py>, x: &Bound<'py, PyAny>, decimals: i32) 
 pub fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
     add_elementwise(m)?;
     add_reductions(m)?;
-    m.add_function(wrap_pyfunction!(minmax, m)?)?;
-    m.add_function(wrap_pyfunction!(logical_scan, m)?)?;
-    m.add_function(wrap_pyfunction!(_accumulate, m)?)?;
-    m.add_function(wrap_pyfunction!(_slopes, m)?)?;
-    m.add_function(wrap_pyfunction!(_sliding, m)?)?;
-    m.add_function(wrap_pyfunction!(_sliding_pick, m)?)?;
-    m.add_function(wrap_pyfunction!(_at, m)?)?;
-    m.add_function(wrap_pyfunction!(mean, m)?)?;
-    m.add_function(wrap_pyfunction!(average, m)?)?;
-    m.add_function(wrap_pyfunction!(var, m)?)?;
-    m.add_function(wrap_pyfunction!(self::std, m)?)?;
-    m.add_function(wrap_pyfunction!(norm, m)?)?;
-    m.add_function(wrap_pyfunction!(cov, m)?)?;
-    m.add_function(wrap_pyfunction!(corrcoef, m)?)?;
-    m.add_function(wrap_pyfunction!(histogram, m)?)?;
-    m.add_function(wrap_pyfunction!(round, m)?)
+    for f in [
+        wrap_pyfunction!(minmax, m)?, wrap_pyfunction!(logical_scan, m)?, wrap_pyfunction!(_accumulate, m)?, wrap_pyfunction!(_slopes, m)?,
+        wrap_pyfunction!(_sliding, m)?, wrap_pyfunction!(_sliding_pick, m)?, wrap_pyfunction!(_at, m)?, wrap_pyfunction!(mean, m)?,
+        wrap_pyfunction!(average, m)?, wrap_pyfunction!(var, m)?, wrap_pyfunction!(self::std, m)?, wrap_pyfunction!(norm, m)?, wrap_pyfunction!(cov, m)?,
+        wrap_pyfunction!(corrcoef, m)?, wrap_pyfunction!(histogram, m)?, wrap_pyfunction!(round, m)?,
+    ] { m.add_function(f)?; }
+    Ok(())
 }

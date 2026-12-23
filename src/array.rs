@@ -1,6 +1,6 @@
 //! Value-semantic arrays: a layout and a read plan over shared compact sources. Views compose their reads; explicit copies and writes detach storage.
 use crate::agreement::{Agreement, Binding, Mapping, Missing, Read, ReadPlan, ReadRoute};
-use crate::buffer::{Buffer, DType, Element, Items, View};
+use crate::buffer::{Buffer, DType, Element, View};
 use crate::error::{Error, Kind};
 use crate::gather::Writes;
 use crate::layout::{Keys, Lanes, Layout, element_count};
@@ -31,8 +31,7 @@ impl Array {
     fn is_compact(&self) -> bool { self.sources.len() == 1 && self.sources[0].len() == self.len() && matches!(self.plan.route(), ReadRoute::Input(0)) }
     fn detach(&mut self) {
         if self.is_compact() { return; }
-        let items = self.view().cast(self.dtype()).expect("an array reads at its own dtype");
-        let buffer = match items { Items::Owned(buffer) => buffer, Items::Borrowed(view) => Buffer::copied(view, 0..view.len()) };
+        let buffer = self.view().cast(self.dtype()).expect("an array reads at its own dtype").into_buffer();
         self.sources = Arc::from([Arc::new(buffer)]);
         self.plan = ReadPlan::input(0, self.len());
     }
@@ -86,17 +85,16 @@ impl Array {
         Read { sources: &sources, plan: &read }.read_into(0..n, source.dtype(), true, &mut buffer)?;
         Self::new(plan.layout.clone(), buffer)
     }
-    /// Joins arrays of one dtype along an axis, retaining the usual layout rules.
+    /// Joins arrays of one dtype along an axis. On the other axes, arrays with the same keys in different orders take the first array's order.
     pub fn concatenate(arrays: &[ArrayView<'_>], axis: usize) -> Result<Self, Error> {
-        let Some(source) = arrays.first() else { return Err(Error::new(Kind::Length, "concatenate needs an array")) };
-        let mut layout = source.layout().clone();
-        for view in &arrays[1..] {
-            if view.dtype() != source.dtype() { return Err(Error::new(Kind::Domain, "concatenate items must have one dtype")); }
-            layout = crate::structure::catenate(&layout, view.layout(), axis)?;
-        }
+        let (layout, orders) = crate::structure::catenate(&arrays.iter().map(|a| a.layout()).collect::<Vec<_>>(), axis)?;
+        let source = &arrays[0];
         let dtype = source.dtype();
+        if arrays.iter().any(|a| a.dtype() != dtype) { return Err(Error::new(Kind::Domain, "concatenate items must have one dtype")); }
         let outer = Lanes::new(source.layout().shape(), axis)?.outer;
-        let parts = arrays.iter().map(|a| a.cast(dtype)).collect::<Result<Vec<_>, _>>()?;
+        let parts = arrays.iter().zip(orders).map(|(a, order)| match order {
+            Some(steps) => a.remapped(Mapping::from(steps), a.len()).cast(dtype), None => a.cast(dtype)
+        }).collect::<Result<Vec<_>, _>>()?;
         let sources: Vec<_> = parts.iter().map(|part| Binding::full(part.view())).collect();
         let plan = ReadPlan::joined(outer, sources.iter().enumerate().map(|(i, source)| ReadPlan::input(i, source.items)))?;
         let mut buffer = Buffer::with_capacity(dtype, layout.count());
@@ -106,21 +104,18 @@ impl Array {
     pub fn choose(condition: ArrayView<'_>, x: ArrayView<'_>, y: ArrayView<'_>) -> Result<Self, Error> {
         if condition.dtype() != DType::Boolean { return Err(Error::new(Kind::Domain, "condition must be Boolean")); }
         if x.dtype() != y.dtype() { return Err(Error::new(Kind::Domain, "chosen items must have one dtype")); }
-        let pair = Agreement::new(x.layout(), y.layout())?;
-        let whole = Agreement::onto(&pair.layout, condition.layout())?;
-        let x = x.remapped(pair.left, pair.len).remapped(whole.left.clone(), whole.len);
-        let y = y.remapped(pair.right, pair.len).remapped(whole.left, whole.len);
-        let condition = condition.remapped(whole.right, whole.len);
-        let mut buffer = Buffer::with_capacity(x.dtype(), whole.len);
-        crate::operation::choose((condition.read(), DType::Boolean), &[y.read(), x.read()], 0..whole.len, x.dtype(), true, &mut buffer)?;
-        Self::new(whole.layout, buffer)
+        let (pair, views) = Agreement::new(x.layout(), y.layout())?.read(std::slice::from_ref(&x), &y);
+        let (layout, views) = Agreement::onto(&pair, condition.layout())?.read(&views, &condition);
+        let len = layout.count();
+        let mut buffer = Buffer::with_capacity(x.dtype(), len);
+        crate::operation::choose((views[2].read(), DType::Boolean), &[views[1].read(), views[0].read()], 0..len, x.dtype(), true, &mut buffer)?;
+        Self::new(layout, buffer)
     }
     pub fn broadcasted(source: ArrayView<'_>, shape: &[usize]) -> Result<Self, Error> {
         let agreement = Agreement::new(&Layout::from(shape), source.layout())?;
         if agreement.layout.shape() != shape { return Err(Error::new(Kind::Length, "source doesn't broadcast to this shape")); }
         let source = source.remapped(agreement.right, agreement.len);
-        let buffer = source.cast(source.dtype())?;
-        Self::new(agreement.layout, match buffer { Items::Owned(b) => b, Items::Borrowed(v) => Buffer::copied(v, 0..v.len()) })
+        Self::new(agreement.layout, source.cast(source.dtype())?.into_buffer())
     }
     /// Adjacent differences read two selections through the ordinary kernel. Integer differences wrap at the input width.
     pub fn differences(source: ArrayView<'_>, axis: usize) -> Result<Self, Error> {

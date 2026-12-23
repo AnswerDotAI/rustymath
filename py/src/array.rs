@@ -192,7 +192,7 @@ array_methods! { folds [sum, prod, max, min, all, any, mean] scans [cumsum, cump
         let view = self.core.view();
         let buffer = released(py, || match to {
             DType::Integer(_) => view.cast(self.core.dtype()).and_then(|items| Buffer::floored(items.view(), to, Exactly)),
-            _ => view.cast(to).map(|items| match items { Items::Borrowed(v) => Buffer::copied(v, 0..v.len()), Items::Owned(b) => b }),
+            _ => view.cast(to).map(Items::into_buffer),
         }).map_err(py_err)?;
         Ok(Array::new(Core::new(self.core.layout().clone(), buffer).map_err(py_err)?))
     }
