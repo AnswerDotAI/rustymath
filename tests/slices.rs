@@ -501,6 +501,9 @@ mod reductions {
         }
         assert!(!sliding::<i64, Sum>(&[i64::MAX, 1, 0], [1, 3, 1], 2).1);
         assert!(!sliding::<i64, Sum>(&[i64::MAX; 20], [1, 20, 1], 10).1);
+        let mut spike = [0; 18];
+        spike[9] = i64::MAX;
+        assert!(sliding::<i64, Sum>(&spike, [1, 18, 1], 9).1);
     }
 
     /// Each window along two axes folds as its items do, for windows that slide or tile along either axis, a window of one row along one of them, and a float maximum beside NaN. A window wider than the direct folds take gives `None`.

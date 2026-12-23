@@ -146,6 +146,12 @@ fn oriented<T: Copy>(x: &[T], o: Orientation, [rows, cols]: [usize; 2]) -> std::
     }
 }
 
+/// The product `a bᴴ` of two matrices stored by rows, of sizes `m`×`k` and `n`×`k` for `size = [m, k, n]`.
+pub(crate) fn times_adjoint<T: Scalar>(a: &[T], b: &[T], size: [usize; 3]) -> Vec<T> where PlusTimes: Inner<T, Out = T> {
+    let b = if T::COMPLEX { b.iter().map(|&x| x.conj()).collect() } else { Cow::Borrowed(b) };
+    PlusTimes.inner_ops(a, &b, [Orientation::Normal, Orientation::Transpose], size)
+}
+
 /// `+.×`, the matrix product, at `i64`, `f32` and `f64`, and complex numbers with parts of either type. Native float steps use fused multiply-add where the target has one; Accelerate computes them on macOS. Nonfinite complex results need not match scalar arithmetic. Native complex products form each part from two real products of the parts, as scalar multiplication does. A small imaginary part beside a large real part keeps its own relative accuracy.
 #[derive(Default)]
 pub struct PlusTimes;

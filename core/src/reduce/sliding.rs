@@ -13,39 +13,40 @@ fn hgw<T: Copy, R: Reduction<T>, const ONE: bool>(
     // A local row of one item stays in a register, where a row in memory would put a store and a load in each step's chain. The loops index the row item by item: `steps_of` put it in memory and made `⌈/50↕v` 1.4 times slower.
     let mut one = [R::unit()];
     let row = if ONE { &mut one[..] } else { &mut row[..inner] };
-    for (b, block) in lane.chunks(width * inner).enumerate() {
-        let (start, last) = (b * width * inner, block.len() - inner);
-        // Each row's suffix folds it with the rest of its block, from the block's last row back to its first. Each step of a suffix or a prefix waits for the one before, so both combine through `chain`, the earlier items on the left.
-        let s = &mut suffix[start..start + block.len()];
-        for j in 0..inner {
-            row[j] = one_of::<T, R>(block[last + j], ok);
-            s[last + j] = row[j];
-        }
-        for k in (0..last).step_by(inner).rev() {
+    let span = width * inner;
+    for (b, block) in lane.chunks(span).enumerate() {
+        let start = b * span;
+        if block.len() == span {
+            // The first suffix is a complete window. Only the others need a prefix from the next block.
+            let last = span - inner;
+            let s = &mut suffix[start..start + span];
             for j in 0..inner {
-                row[j] = chain_of::<T, R>(one_of::<T, R>(block[k + j], ok), row[j], ok);
-                s[k + j] = row[j];
+                row[j] = one_of::<T, R>(block[last + j], ok);
+                s[last + j] = row[j];
             }
+            for k in (0..last).step_by(inner).rev() {
+                for j in 0..inner {
+                    row[j] = chain_of::<T, R>(one_of::<T, R>(block[k + j], ok), row[j], ok);
+                    s[k + j] = row[j];
+                }
+            }
+            folds[start..start + inner].copy_from_slice(row);
         }
-        // Each row's prefix folds the block up to it. The first block's whole prefix is the first window.
-        for j in 0..inner { row[j] = one_of::<T, R>(block[j], ok); }
-        if b == 0 {
-            for k in (inner..block.len()).step_by(inner) { for j in 0..inner { row[j] = chain_of::<T, R>(row[j], one_of::<T, R>(block[k + j], ok), ok); } }
-            folds[..inner].copy_from_slice(row);
-            continue;
+        if b == 0 { continue; }
+        // Row i ends the window starting i + 1 rows into the previous block.
+        let from = start + inner - span;
+        let prefix = &block[..block.len().min(span - inner)];
+        let (windows, earlier) = (&mut folds[from..from + prefix.len()], &suffix[from..from + prefix.len()]);
+        for j in 0..inner {
+            row[j] = one_of::<T, R>(prefix[j], ok);
+            windows[j] = merge_of::<T, R>(earlier[j], row[j], ok);
         }
-        // In a later block, row `i` ends the window that starts `i + 1` rows into the block before: the fold of that block's suffix there and this prefix.
-        let from = start + inner - width * inner;
-        let (windows, earlier) = (&mut folds[from..from + block.len()], &suffix[from..from + block.len()]);
-        for j in 0..inner { windows[j] = merge_of::<T, R>(earlier[j], row[j], ok); }
-        for k in (inner..block.len()).step_by(inner) {
+        for k in (inner..prefix.len()).step_by(inner) {
             for j in 0..inner {
-                row[j] = chain_of::<T, R>(row[j], one_of::<T, R>(block[k + j], ok), ok);
+                row[j] = chain_of::<T, R>(row[j], one_of::<T, R>(prefix[k + j], ok), ok);
                 windows[k + j] = merge_of::<T, R>(earlier[k + j], row[j], ok);
             }
         }
-        // A window that starts this block is the whole block, which the prefix holds once its last row is in.
-        if block.len() == width * inner { folds[start..start + inner].copy_from_slice(row); }
     }
 }
 

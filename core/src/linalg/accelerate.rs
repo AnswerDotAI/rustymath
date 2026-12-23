@@ -159,19 +159,8 @@ fn real_eig<R: Native>(
     if geev(job, (&mut x, ld as Int), [&mut wr, &mut wi], (&mut vr, ldvr as Int), (&mut work, lwork)) != 0 { return None; }
     let values = wr.iter().zip(&wi).map(|(&re, &im)| Complex::new(re, im)).collect();
     if !vectors { return Some(Eig { values, vectors: Vec::new() }); }
-    let mut v = filled(n * n, Complex::zero());
-    let mut j = 0;
-    while j < n {
-        let pair = wi[j] != R::zero();
-        for r in 0..n {
-            let x = vr[j * ldvr + r];
-            if !pair { v[r * n + j] = Complex::new(x, R::zero()); continue; }
-            let y = vr[(j + 1) * ldvr + r];
-            (v[r * n + j], v[r * n + j + 1]) = (Complex::new(x, y), Complex::new(x, -y));
-        }
-        j += if pair { 2 } else { 1 };
-    }
-    Some(Eig { values, vectors: v })
+    let vectors = super::factor::general::vector_columns(&vr, ldvr, &values, false);
+    Some(Eig { values, vectors })
 }
 
 /// `?geev` for a real type. A complex matrix's general eigen problem takes the native solver instead.

@@ -1,9 +1,9 @@
-//! The general eigen problem for real and complex matrices, as LAPACK's `dgehd2`, `dlahqr` and `dtrevc` solve it for real ones, and `zgehd2`, `zlahqr` and `ztrevc` for complex ones. Householder reflections reduce the matrix to upper Hessenberg form. QR iterations then reduce that to Schur form. For a real matrix, Francis double-shift iterations leave a quasi-triangular matrix whose 2×2 diagonal blocks each hold a complex conjugate pair of eigenvalues. For a complex matrix, single-shift iterations leave a triangular one. Back substitution gives the Schur form's eigenvectors. The accumulated transformations turn them into the matrix's own. Those transformations build up as the rows of Zᵀ, where each reflection reads contiguous memory.
+//! The general eigen problem for real and complex matrices, as LAPACK's `dgehd2`, `dlahqr` and `dtrevc` solve it for real ones, and `zgehd2`, `zlahqr` and `ztrevc` for complex ones. Householder reflections reduce the matrix to upper Hessenberg form. QR iterations then reduce that to Schur form. For a real matrix, Francis double-shift iterations leave a quasi-triangular matrix whose 2×2 diagonal blocks each hold a complex conjugate pair of eigenvalues. For a complex matrix, single-shift iterations leave a triangular one. Back substitution gives the Schur form's eigenvectors. The transformations accumulate in Zᵀ. The Schur eigenvectors X and the matrix's own eigenvectors V also lie in contiguous rows: Vᵀ = Xᵀ Zᵀ.
 use super::*;
 use num_complex::Complex;
 use std::ops::Range;
 
-/// The native eigen decomposition of the finite, nonempty real or complex `n`×`n` matrix `a`, with eigenvectors only where `vectors` is true. `Tiled::eig` uses it for complex matrices on every target, and for real ones off macOS. A matrix whose largest item lies outside the safe range first scales by a power of two. Its eigenvalues then scale back exactly.
+/// The native eigen decomposition of the finite, nonempty real or complex `n`×`n` matrix `a`, with eigenvectors only where `vectors` is true. `Tiled::eig` uses it for complex matrices on every target, and for real ones where Accelerate's GEEV isn't selected. A matrix whose largest item lies outside the safe range first scales by a power of two. Its eigenvalues then scale back exactly.
 pub(in crate::linalg) fn native<T: Schur>(a: &[T], n: usize, vectors: bool) -> Option<Eig<T::Real>> {
     // The working copy's rows start `ld` items apart. The right reflections read down columns. With rows whose length is a multiple of a large power of two, a column's items would all fall in the same few cache sets and keep evicting each other.
     let ld = n + 8;
@@ -16,19 +16,17 @@ pub(in crate::linalg) fn native<T: Schur>(a: &[T], n: usize, vectors: bool) -> O
     let schur = T::schur(&mut h, ld, &mut zt, n, vectors)?;
     let values = schur.iter().map(|&z| scale.map_or(z, |s| z / s)).collect();
     if !vectors { return Some(Eig { values, vectors: Vec::new() }); }
-    let x = T::schur_vectors(&h, ld, n, &schur);
-    let v = T::multiply(Matrix::rows(&zt, n).transpose(), Matrix::rows(&x, n), [n; 3]);
-    Some(Eig { values, vectors: T::unit_vectors(&v, n, &schur) })
+    let xt = T::schur_vectors(&h, ld, n, &schur);
+    let vt = T::multiply(Matrix::rows(&xt, n), Matrix::rows(&zt, n), [n; 3]);
+    Some(Eig { values, vectors: vector_columns(&vt, n, &schur, true) })
 }
 
 /// The steps of the general eigen problem that differ between real and complex matrices. `native` runs the steps they share.
 pub(in crate::linalg) trait Schur: Tiled {
     /// Reduces the upper Hessenberg matrix `h`, whose rows start `ld` items apart, to Schur form, and gives the eigenvalues in the order the Schur form holds them. Where `wantt` is true, each iteration transforms the whole of `h`. Each transformation then also acts on the rows of `zt`, which hold Qᵀ on entry and Zᵀ on exit. Where `wantt` is false, `zt` is empty. Each iteration then transforms only the rows and columns it still acts on. `None` where the iterations don't converge.
     fn schur(h: &mut [Self], ld: usize, zt: &mut [Self], n: usize, wantt: bool) -> Option<Vec<Complex<Self::Real>>>;
-    /// The eigenvectors of the Schur form `t`, whose rows start `ld` items apart, as the columns of an `n`×`n` matrix, for the eigenvalues `values` that `schur` gave.
+    /// The eigenvectors of the Schur form `t`, whose rows start `ld` items apart, as the rows of an `n`×`n` matrix, for the eigenvalues `values` that `schur` gave.
     fn schur_vectors(t: &[Self], ld: usize, n: usize, values: &[Complex<Self::Real>]) -> Vec<Self>;
-    /// The eigenvectors in the columns of the `n`×`n` matrix `v`, each scaled to unit length.
-    fn unit_vectors(v: &[Self], n: usize, values: &[Complex<Self::Real>]) -> Vec<Complex<Self::Real>>;
 }
 
 /// A real matrix's Schur form is quasi-triangular. Each 2×2 diagonal block holds a complex conjugate pair of eigenvalues.
@@ -38,21 +36,12 @@ impl<T: Native + Tiled<Real = T>> Schur for T {
         Some(wr.into_iter().zip(wi).map(|(re, im)| Complex::new(re, im)).collect())
     }
     fn schur_vectors(t: &[T], ld: usize, n: usize, values: &[Complex<T>]) -> Vec<T> { quasi_vectors(t, ld, n, values) }
-    fn unit_vectors(v: &[T], n: usize, values: &[Complex<T>]) -> Vec<Complex<T>> { real_units(v, n, values) }
 }
 
 /// A complex matrix's Schur form is upper triangular, with the eigenvalues on its diagonal.
 impl<R: Native + Tiled<Real = R>> Schur for Complex<R> where Complex<R>: Tiled<Real = R> {
     fn schur(h: &mut [Self], ld: usize, zt: &mut [Self], n: usize, wantt: bool) -> Option<Vec<Self>> { single_shift(h, ld, zt, n, wantt) }
     fn schur_vectors(t: &[Self], ld: usize, n: usize, _: &[Self]) -> Vec<Self> { triangular_vectors(t, ld, n) }
-    fn unit_vectors(v: &[Self], n: usize, _: &[Self]) -> Vec<Self> {
-        let mut vectors = v.to_vec();
-        for j in 0..n {
-            let scale = unit(&(0..n).map(|i| v[i * n + j]).collect::<Vec<_>>());
-            for i in 0..n { vectors[i * n + j] = vectors[i * n + j].mul_real(scale) }
-        }
-        vectors
-    }
 }
 
 /// Reduces `h` to upper Hessenberg form by Householder reflections, as LAPACK's `dgehd2` and `zgehd2` do, and gives the reflections in the layout that `reflections` reads, with each one's `τ`. Reflection `k`, `H = I - τ v vᴴ`, maps column `k`'s items below the subdiagonal to zero. Its vector is 1 at row `k + 1`, and row `k` of the first result keeps the rest of it, from column `k + 2`. Each reflection applies as `Hᴴ` from the left to the rows below row `k`, then as `H` from the right to every row.
@@ -325,22 +314,20 @@ fn standard<T: Native>(mut a: T, mut b: T, mut c: T, mut d: T) -> ([T; 4], [T; 4
     ([a, b, c, d], [a, im, d, -im], (cs, sn))
 }
 
-/// The eigenvectors of the quasi-triangular `n`×`n` Schur form `t`, whose eigenvalues are `values`, as the columns of an `n`×`n` matrix. A real eigenvalue's vector fills its own column. A complex pair's first column holds the real part of the vector for the eigenvalue with the positive imaginary part, and its second column the imaginary part. Each vector comes from back substitution in `t - λ I`, as LAPACK's `dtrevc` does it, with a divisor smaller than `ε` times `t`'s size raised to that. Complex quotients follow Smith's method, which never squares a divisor. A vector whose items grow past the square root of the largest float scales down, so that sums of its products never overflow.
+/// The eigenvectors of the quasi-triangular `n`×`n` Schur form `t`, whose eigenvalues are `values`, as the rows of an `n`×`n` matrix. A real eigenvalue's vector fills its own row. A complex pair's first row holds the real part of the vector for the eigenvalue with the positive imaginary part, and its second row the imaginary part. Each vector comes from back substitution in `t - λ I`, as LAPACK's `dtrevc` does it, with a divisor smaller than `ε` times `t`'s size raised to that. Complex quotients follow Smith's method, which never squares a divisor. A vector whose items grow past the square root of the largest float scales down, so that sums of its products never overflow.
 fn quasi_vectors<T: Native>(t: &[T], ld: usize, n: usize, values: &[Complex<T>]) -> Vec<T> {
     let zero = T::zero();
     let size = (0..n).fold(zero, |s, i| t[i * ld + i.saturating_sub(1)..i * ld + n].iter().fold(s, |s, x| s + x.abs()));
     let smin = (T::epsilon() * size).max(T::min_positive_value() * T::narrow(n as f64) / T::epsilon());
     let bound = T::max_value().sqrt();
     let mut x = vec![zero; n * n];
-    let (mut xr, mut xi) = (vec![zero; n], vec![zero; n]);
     let mut k = n;
     while k > 0 {
         k -= 1;
         // A complex pair's second eigenvalue, with the negative imaginary part, comes first on the way up.
         let pair = values[k].im != zero;
         let top = if pair { k - 1 } else { k };
-        xr[..=k].fill(zero);
-        xi[..=k].fill(zero);
+        let (xr, xi) = x[top * n..(k + 1) * n].split_at_mut(n);
         let lambda = values[top];
         if pair {
             let (b, c) = (t[top * ld + k], t[k * ld + top]);
@@ -364,36 +351,40 @@ fn quasi_vectors<T: Native>(t: &[T], ld: usize, n: usize, values: &[Complex<T>])
                 let (rp, rq, det) = (r(p), r(q), raised(a * d - b * c));
                 [(rp * d - b * rq).quotient(det), (a * rq - c * rp).quotient(det)]
             } else { [r(p).quotient(raised(at(p, p) - lambda)), Complex::new(zero, zero)] };
-            for (row, x) in (p..p + rows).zip(solved) { (xr[row], xi[row]) = (x.re, x.im) }
+            for (row, x) in (p..p + rows).zip(solved) { xr[row] = x.re; if pair { xi[row] = x.im } }
             i = p;
             let largest = solved[..rows].iter().fold(zero, |m, x| m.max(x.re.abs()).max(x.im.abs()));
-            if largest > bound { let shrink = largest.recip(); for x in xr[i..=k].iter_mut().chain(&mut xi[i..=k]) { *x = *x * shrink } }
+            if largest > bound { let shrink = largest.recip(); for x in xr.iter_mut().chain(xi.iter_mut()) { *x = *x * shrink } }
         }
-        for row in 0..=k { x[row * n + top] = xr[row]; if pair { x[row * n + k] = xi[row] } }
         k = top;
     }
     x
 }
 
-/// The eigenvectors that the columns of the real `n`×`n` matrix `v` give, as `quasi_vectors` lays them out for the eigenvalues `values`, each of unit length.
-fn real_units<T: Native>(v: &[T], n: usize, values: &[Complex<T>]) -> Vec<Complex<T>> {
-    let zero = T::zero();
-    let mut vectors = vec![Complex::new(zero, zero); n * n];
+/// Convert the rows of `vt`, spaced `ld` items apart, to the unit columns of `Eig`. A real matrix stores a conjugate pair in two rows: real part first, imaginary part second. LAPACK's `geev` already gives unit vectors.
+pub(in crate::linalg) fn vector_columns<T: Scalar>(vt: &[T], ld: usize, values: &[Complex<T::Real>], normalize: bool) -> Vec<Complex<T::Real>> {
+    let (n, zero) = (values.len(), T::Real::zero());
+    let mut vectors = filled(n * n, Complex::new(zero, zero));
     let mut j = 0;
     while j < n {
-        let pair = values[j].im != zero;
-        let z: Vec<Complex<T>> = (0..n).map(|i| Complex::new(v[i * n + j], if pair { v[i * n + j + 1] } else { zero })).collect();
-        let scale = unit(&z);
-        for (i, &x) in z.iter().enumerate() { vectors[i * n + j] = x * scale; if pair { vectors[i * n + j + 1] = (x * scale).conj() } }
+        let pair = !T::COMPLEX && values[j].im != zero;
+        let z = (0..n).map(|i| {
+            let x = vt[j * ld + i];
+            Complex::new(x.re(), if pair { vt[(j + 1) * ld + i].re() } else { x.im() })
+        });
+        let scale = if normalize {
+            // Dividing by the largest modulus before squaring keeps the sum of squares finite.
+            let largest = z.clone().fold(zero, |m, x| m.max(x.norm()));
+            (largest * z.clone().fold(zero, |s, x| s + (x / largest).norm_sqr()).sqrt()).recip()
+        } else { T::Real::one() };
+        for (i, x) in z.enumerate() {
+            let v = x * scale;
+            vectors[i * n + j] = v;
+            if pair { vectors[i * n + j + 1] = v.conj() }
+        }
         j += if pair { 2 } else { 1 };
     }
     vectors
-}
-
-/// The factor that scales the vector `z` to unit length. Dividing by the largest modulus before squaring keeps the sum of squares finite.
-fn unit<R: Native>(z: &[Complex<R>]) -> R {
-    let largest = z.iter().fold(R::zero(), |m, x| m.max(x.norm()));
-    (largest * z.iter().fold(R::zero(), |s, &x| s + (x / largest).norm_sqr()).sqrt()).recip()
 }
 
 /// Reduces the complex upper Hessenberg matrix `h`, whose rows start `ld` items apart, to upper triangular Schur form by single-shift QR iterations, as LAPACK's `zlahqr` does, and gives the eigenvalues from its diagonal. `zt` and `wantt` act as in `francis`. Unit scalings of rows and columns first make each subdiagonal item real. Each iteration keeps them real. `None` where an eigenvalue takes more than `30 max(10, n)` iterations.
@@ -515,25 +506,23 @@ fn single_shift<R: Native>(h: &mut [Complex<R>], ld: usize, zt: &mut [Complex<R>
     }
 }
 
-/// The eigenvectors of the upper triangular `n`×`n` Schur form `t`, whose rows start `ld` items apart, as the columns of an `n`×`n` matrix. Column `k` solves `(t - t_kk I) x = 0`, with `x_k = 1` and zeros below it, by back substitution, as LAPACK's `ztrevc` does. Small divisors raise to `smin`, and large vectors scale down, as in `quasi_vectors`.
+/// The eigenvectors of the upper triangular `n`×`n` Schur form `t`, whose rows start `ld` items apart, as the rows of an `n`×`n` matrix. Row `k` solves `(t - t_kk I) x = 0`, with `x_k = 1` and zeros after it, by back substitution, as LAPACK's `ztrevc` does. Small divisors raise to `smin`, and large vectors scale down, as in `quasi_vectors`.
 fn triangular_vectors<R: Native>(t: &[Complex<R>], ld: usize, n: usize) -> Vec<Complex<R>> {
     let rzero = R::zero();
     let size = (0..n).fold(rzero, |s, i| t[i * ld + i..i * ld + n].iter().fold(s, |s, x| s + x.norm()));
     let smin = (R::epsilon() * size).max(R::min_positive_value() * R::narrow(n as f64) / R::epsilon());
     let bound = R::max_value().sqrt();
     let mut x = vec![Complex::new(rzero, rzero); n * n];
-    let mut col = x[..n].to_vec();
-    for k in (0..n).rev() {
+    for (k, row) in x.chunks_exact_mut(n).enumerate() {
         let lambda = t[k * ld + k];
-        col[k] = Complex::new(R::one(), rzero);
+        row[k] = Complex::new(R::one(), rzero);
         for p in (0..k).rev() {
             let d = t[p * ld + p] - lambda;
             let d = if d.norm() < smin { Complex::new(smin, rzero) } else { d };
-            col[p] = (-dot(&t[p * ld + p + 1..p * ld + k + 1], &col[p + 1..=k])).quotient(d);
-            let largest = col[p].re.abs().max(col[p].im.abs());
-            if largest > bound { let shrink = largest.recip(); for x in &mut col[p..=k] { *x = *x * shrink } }
+            row[p] = (-dot(&t[p * ld + p + 1..p * ld + k + 1], &row[p + 1..=k])).quotient(d);
+            let largest = row[p].re.abs().max(row[p].im.abs());
+            if largest > bound { let shrink = largest.recip(); for x in &mut row[p..=k] { *x = *x * shrink } }
         }
-        for row in 0..=k { x[row * n + k] = col[row] }
     }
     x
 }

@@ -60,10 +60,10 @@ pytest_costs(rms, build=base), pytest_costs(rms)
 Run the existing speed suites locally on the authoritative host. `logged_costs` reads their output. Review repeated costs on the same machine and compare candidate and baseline there. Syd1 thresholds come from released rustymath v0.1.54 measured under `dist`: O3, cross-crate ThinLTO, 16 codegen units, nonincremental. Run `RUSTYMATH_COSTS=1 cargo test --profile dist --test speed`; for Python, run `ship-rs-build --profile dist`, then test the installed wheel with the existing Python speed suite. basedpl uses the same profile, and its own DEV.md gives its native and Node commands. Ordinary `release`/`test` remains the faster-building local-ThinLTO profile. Mac targets and holds are unchanged; never derive ceilings from candidate costs. A budget is a function's expected cost times the multiplier that `set_budgets` applies, as `tests/speed.txt`'s header says. Study costs over budget before deciding whether the code or the estimate needs changing. Set budgets from expected costs with `basedpl.bpltests`:
 
 ```python
-set_budgets(expected, path=rms/'tests/speed.txt', sections=sections)
+set_budgets(expected, path=rms/'tests/speed.txt')
 ```
 
-Here `rms` is this repo's `Path`, `expected` maps each function's name to its expected cost in copies, and `sections` names the item types whose budgets change. `path=rms/'tests/speed_python.txt'` sets the Python cases' budgets. Speed measurements use `parallel::set_threads(1)`. Measure multicore scaling separately.
+`rms` is this repo's `Path`. `expected` maps each `(item type, function name)` pair to its expected cost in copies. `path=rms/'tests/speed_python.txt'` sets the Python cases' budgets. Speed measurements use `parallel::set_threads(1)`. Measure multicore scaling separately.
 
 A calibration run's log also gives each row's counts. `basedpl.bpltests.set_counts` records them in the budget file's column for the platform that ran it.
 
