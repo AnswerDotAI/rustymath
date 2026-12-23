@@ -41,7 +41,7 @@ impl Key for bool {
     #[inline]
     fn from_key(key: i64) -> Option<Self> { matches!(key, 0 | 1).then_some(key == 1) }
     #[inline]
-    fn range(x: &[Self]) -> (i64, i64) { extreme_keys(x) }
+    fn range(x: &[Self]) -> (i64, i64) { let first = x[0]; if x.contains(&!first) { (0, 1) } else { (first.key(), first.key()) } }
 }
 impl Key for char {
     #[inline]

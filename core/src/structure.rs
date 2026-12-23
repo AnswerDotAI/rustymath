@@ -151,19 +151,7 @@ pub fn addressed_parts(
 /// Plans a selection by written parts on `layout`, as `⌷` and the Python frontends read brackets. `claims` give each part's axis name and width, as for `addressed_parts`, and `explicit` its axes. `decode(i, axis)` gives the selector of written part `i` at source `axis`, with whether it reads one position. Axes that no part reaches stay whole, and a part wider than one axis reads its axes as one. Also gives whether the selection reads one item: one position on every source axis, in order. `broadcast` pairs index arrays as `select` does. `err` converts this module's errors to the caller's.
 pub fn plan_parts<E>(
     layout: &Layout, claims: &[IndexPart<(Option<&str>, usize)>], explicit: Option<&[usize]>, broadcast: bool,
-    decode: impl FnMut(usize, usize) -> Result<(Selector, bool), E>, err: impl Fn(Error) -> E) -> Result<(Plan, bool), E> {
-    let r = routes(layout, claims, explicit, decode, &err)?;
-    Ok((plan_routes(layout, &r, broadcast).map_err(&err)?, r.one))
-}
-
-/// The selectors of a selection by written parts (`routes`): one for each axis of the layout that `sources` regroups the source into, with the source axes that each reads, and whether the selection reads one item, one position on every source axis in order.
-#[derive(Clone, Debug)]
-pub struct Routes { pub selectors: Vec<Selector>, pub sources: Vec<Vec<usize>>, pub one: bool }
-
-/// The routes of a selection by written parts on `layout`, as `plan_parts` takes them. `claims` give each part's axis name and width, as for `addressed_parts`, and `explicit` its axes. `decode(i, axis)` gives the selector of written part `i` at source `axis`, with whether it reads one position. Axes that no part reaches stay whole (`Selector::All`), and a part wider than one axis reads its axes as one.
-pub fn routes<E>(
-    layout: &Layout, claims: &[IndexPart<(Option<&str>, usize)>], explicit: Option<&[usize]>,
-    mut decode: impl FnMut(usize, usize) -> Result<(Selector, bool), E>, err: impl Fn(Error) -> E) -> Result<Routes, E> {
+    mut decode: impl FnMut(usize, usize) -> Result<(Selector, bool), E>, err: impl Fn(Error) -> E) -> Result<(Plan, bool), E> {
     let shape = layout.shape();
     let (mut one, mut next, mut sources, mut selectors) = (claims.iter().any(|p| matches!(p, IndexPart::Axis(_))), 0, Vec::<Vec<usize>>::new(), Vec::new());
     for (axis, part) in addressed_parts(layout, claims, explicit).map_err(&err)? {
@@ -194,18 +182,14 @@ pub fn routes<E>(
     }
     one &= next == shape.len();
     sources.extend((next..shape.len()).map(|a| vec![a]));
-    Ok(Routes { selectors, sources, one })
+    let layout = route_layout(layout, &sources).map_err(&err)?;
+    Ok((select(&layout, selectors, broadcast).map_err(err)?, one))
 }
 
-/// The plan of the selection that `routes` gives on `layout`, as `plan_parts` plans it.
-pub fn plan_routes(layout: &Layout, routes: &Routes, broadcast: bool) -> Result<Plan, Error> {
-    planned(route_layout(layout, routes)?.as_ref(), routes.selectors.clone(), broadcast)
-}
-
-fn route_layout<'a>(layout: &'a Layout, routes: &Routes) -> Result<Cow<'a, Layout>, Error> {
+fn route_layout<'a>(layout: &'a Layout, sources: &[Vec<usize>]) -> Result<Cow<'a, Layout>, Error> {
     let shape = layout.shape();
-    if routes.sources.len() == shape.len() { return Ok(Cow::Borrowed(layout)); }
-    regrouped(layout, routes.sources.iter().map(|s| s.iter().map(|&a| shape[a]).product()).collect(), &routes.sources, &[]).map(Cow::Owned)
+    if sources.len() == shape.len() { return Ok(Cow::Borrowed(layout)); }
+    regrouped(layout, sources.iter().map(|s| s.iter().map(|&a| shape[a]).product()).collect(), sources, &[]).map(Cow::Owned)
 }
 
 /// One independent axis selector. Positions are zero-based and already normalized; a range can walk backwards. `All` keeps the whole axis, whatever its length. An index array replaces its axis by the axes of its layout. Its positions, a [`Table`], lie within the axis or are `Steps::FILL`, which reads the caller's fill. The code that builds an index array checks its positions, as `index_positions` and `index_table` do. `NewAxis` inserts a length-one axis without consuming an input axis.
@@ -213,9 +197,7 @@ fn route_layout<'a>(layout: &'a Layout, routes: &Routes) -> Result<Cow<'a, Layou
 pub enum Selector { At(usize), Range { start: usize, len: usize, step: isize }, All, Indices { layout: Layout, positions: Table }, NewAxis }
 
 /// Selects with one selector for each leading axis of `layout`, in order, keeping the axes that no selector mentions. A single position removes its axis, and a range keeps it in place. An index array's axes replace its axis. An unnamed vector keeps the axis's name and the keys at the positions it selects if none repeats, as a named vector without keys of its own keeps those keys, and an unnamed index array of another rank has plain axes. Index arrays pair, as arguments pair in arithmetic: all of them with `broadcast`, as `.[]` reads them, and otherwise those that share an axis name, as `⌷` reads them. Paired index arrays put their axes where the first of them was. A range pairs with an index array that has its axis's name. Positions that step evenly along each axis read as strides (`strided`), whether one index array gives them or paired arrays sum to them. One index array whose positions read a stretch of its axis past the ends, as edge modes and positions that count back from the end give them, reads as one padded or rotated entry.
-pub fn select(layout: &Layout, selectors: Vec<Selector>, broadcast: bool) -> Result<Plan, Error> { planned(layout, selectors, broadcast) }
-
-fn planned(layout: &Layout, selectors: Vec<Selector>, broadcast: bool) -> Result<Plan, Error> {
+pub fn select(layout: &Layout, selectors: Vec<Selector>, broadcast: bool) -> Result<Plan, Error> {
     let (shape, stride) = (layout.shape(), strides(layout.shape()));
     let mut parts = Vec::with_capacity(shape.len());
     let mut axis = 0;
@@ -225,7 +207,7 @@ fn planned(layout: &Layout, selectors: Vec<Selector>, broadcast: bool) -> Result
         parts.push(Part::of(selector, layout, axis, stride[axis])?);
         axis += 1;
     }
-    parts.extend((axis..shape.len()).map(|a| Part::new(Steps::along(shape[a], 1), layout.axes(a..a + 1), stride[a], shape[a])));
+    parts.extend((axis..shape.len()).map(|a| Part::whole(layout, a, stride[a])));
     let names: Vec<Arc<str>> = parts.iter().filter(|p| p.array).flat_map(|p| p.axes.names().iter().flatten().cloned()).collect();
     for part in parts.iter_mut().filter(|p| !p.array && p.axes.name(0).is_some_and(|n| names.contains(n))) { part.array = true; }
     // The index arrays that pair, each group in order.
@@ -266,13 +248,18 @@ struct Part { steps: Steps, axes: Layout, stride: usize, size: usize, array: boo
 impl Part {
     fn new(steps: Steps, axes: Layout, stride: usize, size: usize) -> Self { Part { steps, axes, stride, size, array: false, alone: None } }
 
+    fn whole(layout: &Layout, axis: usize, stride: usize) -> Self {
+        let size = layout.shape()[axis];
+        Self::new(Steps::along(size, 1), layout.axes(axis..axis + 1), stride, size)
+    }
+
     fn of(selector: Selector, layout: &Layout, axis: usize, stride: usize) -> Result<Self, Error> {
         let size = layout.shape()[axis];
         let outside = || Error::new(Kind::Index, "axis selector is outside its axis");
         match selector {
             Selector::At(i) if i < size => Ok(Part::new(Steps::Stride { start: i, len: 1, step: 0 }, Layout::EMPTY, stride, size)),
             Selector::At(_) => Err(outside()),
-            Selector::All => Self::of(Selector::Range { start: 0, len: size, step: 1 }, layout, axis, stride),
+            Selector::All => Ok(Self::whole(layout, axis, stride)),
             Selector::Range { start, len, step } => {
                 if len > 0 && !(start < size && start.checked_add_signed(step.saturating_mul((len - 1) as isize)).is_some_and(|i| i < size)) {
                     return Err(outside());
@@ -587,12 +574,15 @@ pub fn repeat(layout: &Layout, axis: usize, counts: &[i64]) -> Result<Plan, Erro
 /// Undoes `repeat` with the same counts: one cell for each count. A positive count gives the first cell it made, and any other count a fill. One count must divide the number of cells. More counts must use every cell, unless the axis has one cell.
 pub fn expand(layout: &Layout, axis: usize, counts: &[i64]) -> Result<Plan, Error> { replicated(layout, axis, counts, true) }
 
+fn count_range<C: crate::search::Key>(counts: &[C]) -> (i64, i64) { if counts.is_empty() { (0, 0) } else { C::range(counts) } }
+
 /// `repeat`'s items with no plan to walk: `view`, the items of `layout`, with each cell along `axis` written as many times as its count, a run at a time (`gather::repeat`, or `gather::positions` for counts of 0 and 1). `None` where a count is negative or `axis` has keys, which `repeat`'s plan serves.
 pub fn repeated<C: crate::search::Key>(view: View<'_>, layout: &Layout, axis: usize, counts: &[C]) -> Result<Option<(Layout, crate::buffer::Buffer)>, Error> {
     use crate::buffer::Element;
-    let (lo, hi) = if counts.is_empty() { (0, 0) } else { C::range(counts) };
-    if layout.keys(axis).is_some() || lo < 0 { return Ok(None); }
-    let (lanes, len, shape) = replication(layout, axis, counts, false)?;
+    if layout.keys(axis).is_some() { return Ok(None); }
+    let (lo, hi) = count_range(counts);
+    if lo < 0 { return Ok(None); }
+    let (lanes, len, shape) = replication(layout, axis, counts, (lo, hi), false)?;
     let (total, inner, cell) = (shape[axis], lanes.inner, |j: usize| if lanes.len == 1 { 0 } else { j });
     let mask = counts.len() > 1 && hi <= 1;
     let buffer = with_dtype!(view.dtype(), T => {
@@ -609,7 +599,8 @@ pub fn repeated<C: crate::search::Key>(view: View<'_>, layout: &Layout, axis: us
 }
 
 /// The lanes along `axis` of `layout`, the number of cells that `counts` repeat or undo, and the result's shape, for `repeat`, or `expand` where `inverse`.
-fn replication<C: crate::search::Key>(layout: &Layout, axis: usize, counts: &[C], inverse: bool) -> Result<(Lanes, usize, Vec<usize>), Error> {
+fn replication<C: crate::search::Key>(
+    layout: &Layout, axis: usize, counts: &[C], (lo, hi): (i64, i64), inverse: bool) -> Result<(Lanes, usize, Vec<usize>), Error> {
     let lanes = Lanes::new(layout.shape(), axis)?;
     let single = counts.len() == 1;
     let size = |n: i64| Count::of(n).magnitude;
@@ -624,7 +615,7 @@ fn replication<C: crate::search::Key>(layout: &Layout, axis: usize, counts: &[C]
         (true, false) => counts.len(),
     };
     // The greatest count times their number bounds the sum, which then runs unchecked.
-    let most = if counts.is_empty() { 0 } else { let (lo, hi) = C::range(counts); lo.unsigned_abs().max(hi.unsigned_abs()) };
+    let most = lo.unsigned_abs().max(hi.unsigned_abs());
     let total = if inverse { Some(len) } else {
         most.checked_mul(len as u64)
             .and_then(|_| usize::try_from(if single { most * len as u64 } else { counts.iter().map(|n| n.key().unsigned_abs()).sum() }).ok())
@@ -642,7 +633,8 @@ fn unkeyed(layout: &Layout, shape: Vec<usize>) -> Result<Layout, Error> {
 
 /// The plan of `repeat`, or of `expand` where `inverse`. Repeating, each count uses up one cell. Undoing, each count uses up the cells it made and gives back one.
 fn replicated(layout: &Layout, axis: usize, counts: &[i64], inverse: bool) -> Result<Plan, Error> {
-    let (lanes, len, shape) = replication(layout, axis, counts, inverse)?;
+    let (lo, hi) = if inverse { (0, 0) } else { count_range(counts) };
+    let (lanes, len, shape) = replication(layout, axis, counts, (lo, hi), inverse)?;
     let single = counts.len() == 1;
     let count = |j: usize| counts[if single { 0 } else { j }];
     let size = |n: i64| Count::of(n).magnitude;
@@ -667,11 +659,8 @@ fn replicated(layout: &Layout, axis: usize, counts: &[i64], inverse: bool) -> Re
         // The table repeats each count's cell by the count's magnitude, with a fill in place of the cell where the count is negative. A mask of counts 0 and 1 takes `gather::positions`, which skips blocks of zeros.
         let cell = |j: usize| if lanes.len == 1 { 0 } else { j };
         let (mut table, mut positions) = (Vec::with_capacity(shape[axis]), Vec::new());
-        if !single && !keyed && counts.iter().all(|&n| n == 0 || n == 1) {
-            crate::gather::positions(&mut table, counts, shape[axis], |j| cell(j) * lanes.inner)
-        } else {
-            let sizes: std::borrow::Cow<'_, [i64]> =
-                if counts.iter().all(|&n| n >= 0) { counts.into() } else { counts.iter().map(|&n| size(n) as i64).collect() };
+        if !single && !keyed && lo >= 0 && hi <= 1 { crate::gather::positions(&mut table, counts, shape[axis], |j| cell(j) * lanes.inner) } else {
+            let sizes: std::borrow::Cow<'_, [i64]> = if lo >= 0 { counts.into() } else { counts.iter().map(|&n| size(n) as i64).collect() };
             let at = |j: usize| (count(j) > 0).then_some(cell(j));
             crate::gather::repeat(&mut table, len, &sizes, shape[axis], |j| at(j).map_or(Steps::FILL, |c| c * lanes.inner));
             if keyed { crate::gather::repeat(&mut positions, len, &sizes, shape[axis], at); }

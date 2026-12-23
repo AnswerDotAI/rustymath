@@ -4,7 +4,7 @@ use crate::buffer::Element;
 use crate::error::{Error, Kind};
 use crate::gather::{self, Steps};
 use crate::layout::{Layout, count};
-use crate::linalg::{Inner, Orientation, PlusTimes, Scalar};
+use crate::linalg::{Inner, PlusTimes, Scalar, times_adjoint};
 use crate::reduce::{self, Reduction, Sum};
 use crate::{Float, Native};
 use num_traits::{Float as _, One as _, Zero as _};
@@ -164,8 +164,7 @@ pub fn covariance<T: Scalar>(data: &[T], [rows, cols]: [usize; 2], rowvar: bool,
         crate::linalg::transpose_into(data, cols, &mut centered, rows, [rows, cols], |x| x);
     }
     if observations > 0 { for (row, &m) in centered.chunks_mut(observations).zip(&means) { for x in row { *x = *x - m; } } }
-    let conjugate = if !T::COMPLEX { Cow::Borrowed(&centered[..]) } else { Cow::Owned(centered.iter().map(|&x| x.conj()).collect()) };
-    let mut out = PlusTimes.inner_ops(&centered, &conjugate, [Orientation::Normal, Orientation::Transpose], [variables, observations, variables]);
+    let mut out = times_adjoint(&centered, &centered, [variables, observations, variables]);
     let count = T::Real::narrow(observations.saturating_sub(ddof) as f64);
     if correlation {
         let scales: Vec<_> = (0..variables).map(|j| out[j * (variables + 1)].re().sqrt()).collect();

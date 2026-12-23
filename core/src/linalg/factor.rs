@@ -352,11 +352,11 @@ pub fn eigenvalues<T: Factor>(a: &[T], n: usize) -> Option<Vec<Complex<T::Real>>
 
 /// The `m`×`n` matrix `U diag(s) Vᴴ` that an SVD's factors give back: `u` is `m`×`p`, `s` holds the `p` singular values and `v` is `n`×`p`.
 pub fn from_svd<T: Factor>(u: &[T], s: &[T], v: &[T], [m, p, n]: [usize; 3]) -> Vec<T> where PlusTimes: Inner<T, Out = T> {
-    PlusTimes.inner(&scaled_columns(u, s, p), &adjoint(v, n, p), [m, p, n])
+    super::times_adjoint(&scaled_columns(u, s, p), v, [m, p, n])
 }
 
 /// The `n`×`n` matrix `L Lᴴ` that a Cholesky factor `l` gives back.
-pub fn from_cholesky<T: Factor>(l: &[T], n: usize) -> Vec<T> where PlusTimes: Inner<T, Out = T> { PlusTimes.inner(l, &adjoint(l, n, n), [n; 3]) }
+pub fn from_cholesky<T: Factor>(l: &[T], n: usize) -> Vec<T> where PlusTimes: Inner<T, Out = T> { super::times_adjoint(l, l, [n; 3]) }
 
 /// The `n`×`n` matrix `V diag(values) V⁻¹` that an eigen decomposition gives back, from one LU factorization of `vectors`. `None` where the columns of `vectors` aren't independent enough to give the matrix back: where, scaled to unit length, their condition number in the 1-norm exceeds 1/√ε, past which the result loses about half its digits. A defective matrix's eigenvectors give about 1/ε. Also `None` where a pivot is negligible, and for NaN.
 pub fn from_eigen<T: Factor>(values: &[T], vectors: &[T], n: usize) -> Option<Vec<T>> where PlusTimes: Inner<T, Out = T> {
@@ -391,7 +391,9 @@ pub fn is_hermitian<T: Scalar>(a: &[T], n: usize) -> bool { (0..n).all(|i| (0..n
 
 /// `a`, whose rows hold `columns` items, with each column multiplied by the item of `d` at its position.
 fn scaled_columns<T: Scalar>(a: &[T], d: &[T], columns: usize) -> Vec<T> {
-    a.chunks_exact(columns.max(1)).flat_map(|row| row.iter().zip(d).map(|(&x, &s)| x * s)).collect()
+    let mut scaled = Vec::with_capacity(a.len());
+    for row in a.chunks_exact(columns.max(1)) { scaled.extend(row.iter().zip(d).map(|(&x, &s)| x * s)); }
+    scaled
 }
 
 /// Whether every item of `x` is finite, in both parts where it's complex.
