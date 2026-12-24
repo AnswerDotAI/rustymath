@@ -178,6 +178,13 @@ impl Cell {
     #[inline(always)]
     fn each_run(&self, o: usize, step: isize, m: usize, mut each: impl FnMut(usize, usize)) {
         let (mut item, mut at) = (0, o);
+        if self.width() == 1 {
+            let mut one = |r: usize| each(r, (o + self.starts[0]).wrapping_add_signed(step * r as isize));
+            // Blocks of four expose independent loads to LLVM's vectorizer.
+            for block in 0..m / 4 { for k in 0..4 { one(block * 4 + k) } }
+            for r in m / 4 * 4..m { one(r) }
+            return;
+        }
         if let [start] = *self.starts() {
             for _ in 0..m {
                 each(item, at + start);
@@ -296,9 +303,9 @@ pub fn scatter<S: Copy, D>(out: &mut [D], offsets: &[usize], items: &[S], conv: 
 /// Replaces the items of `out` that `steps` reach from `base`, in the order that [`walk`] reads them, with the matching ones of `items`, converted by `conv`, or with the only one when `items` holds one. `items` holds one item for each position the steps reach, or one item. A fill position writes nothing. A conversion other than [`Same`] converts a block of items at a time, whole rows of the first axis up to about `CHUNK` items, then writes that block while it's still in cache. Where `D` has a fixed-width loop that converts from `S` ([`Item::cells_from`]), short cells along a stride convert as they write instead, with no separate pass. The walk's fixed-width loops then move items as [`Unit`]s, so they compile once for each size of item, whatever the types and conversion. Rows longer than `RUN` write along a slice each. Short cells write through one table of their offsets, as [`walk`] reads them. Cells that a table of starts picks, each reaching items a stride apart, as columns' do, must be disjoint or identical. They write in blocks of 8 cells, row by row, so each block's writes share the lines they touch, as [`walk`]'s reads do. A later identical cell wins. Other steps write in [`walk`]'s order.
 pub fn scatter_walk<S: Item, D: Item>(out: &mut [D], items: &[S], base: usize, steps: &[Steps], conv: impl Convert<S, D>) {
     let (base, steps) = Steps::simplify(base, steps);
-    if let Some(items) = conv.borrowed(items) { return scatter_into(out, items, base, &steps, &mut 0); }
-    if let [x] = *items { return scatter_into(out, &[conv.one(x)], base, &steps, &mut 0); }
-    let Some((axis, rest)) = steps.split_first() else { return scatter_into(out, &conv.all(items), base, &steps, &mut 0) };
+    if let Some(items) = conv.borrowed(items) { return scatter_into(out, items, base, &steps, 0); }
+    if let [x] = *items { return scatter_into(out, &[conv.one(x)], base, &steps, 0); }
+    let Some((axis, rest)) = steps.split_first() else { return scatter_into(out, &conv.all(items), base, &steps, 0) };
     // Short cells along a stride, as joins of short lanes and writes of a few columns give, convert as they write where `D` has a fixed-width loop for `S` (`Item::cells_from`).
     if let (&Steps::Stride { start, step, .. }, Some(_)) = (&**axis, short_cells(rest, false)) {
         if D::cells_from(out, items, &conv, base + start, step, rest) { return; }
@@ -312,21 +319,17 @@ pub fn scatter_walk<S: Item, D: Item>(out: &mut [D], items: &[S], base: usize, s
         conv.slice(&mut block, &items[j * width..][..count * width]);
         let mut k = 0;
         for piece in axis.pieces(j, count) {
+            let items = piece.len() * width;
             let (base, first, rest) = Steps::boxed(base, piece, rest);
-            scatter_axis(out, &block, base, &first, rest, &mut k);
+            scatter_axis(out, &block, base, &first, rest, k);
+            k += items;
         }
     }
 }
 
-/// [`scatter_walk`]'s walk after `Steps::simplify`, writing from item `k` on, and moving `k` past each position, fills included.
-fn scatter_into<T: Item>(out: &mut [T], items: &[T], base: usize, steps: &[Cow<Steps>], k: &mut usize) {
-    match steps.split_first() {
-        Some((axis, rest)) => scatter_axis(out, items, base, axis, rest, k),
-        None => {
-            out[base] = nth(items, *k);
-            *k += 1;
-        }
-    }
+/// [`scatter_walk`]'s walk after `Steps::simplify`, writing from item `k` on.
+fn scatter_into<T: Item>(out: &mut [T], items: &[T], base: usize, steps: &[Cow<Steps>], k: usize) {
+    match steps.split_first() { Some((axis, rest)) => scatter_axis(out, items, base, axis, rest, k), None => out[base] = nth(items, k) }
 }
 
 /// The item of `items` at `k`, or its only item where it holds one.
@@ -334,100 +337,84 @@ fn scatter_into<T: Item>(out: &mut [T], items: &[T], base: usize, steps: &[Cow<S
 fn nth<T: Copy>(items: &[T], k: usize) -> T { if let [x] = items { *x } else { items[k] } }
 
 /// [`scatter_into`] for a box whose first axis, `axis`, comes apart from the others, `rest`, as [`walk_axis`] takes one.
-fn scatter_axis<T: Item>(out: &mut [T], items: &[T], base: usize, axis: &Steps, rest: &[Cow<Steps>], k: &mut usize) {
-    let item = |k: usize| nth(items, k);
-    if rest.is_empty() {
-        if axis.len() == 0 { return; }
-        match *axis {
-            Steps::Table(ref t) => {
-                if !t.put_into(out, base, items, *k) {
-                    t.chunks(|j0, run| {
-                        for (j, &o) in run.iter().enumerate() { if o != Steps::FILL { out[base + o] = item(*k + j0 + j) } }
-                    })
-                }
-            }
-            Steps::Stride { start, len, step: 1 } => row(&mut out[base + start..][..len], items, *k),
-            Steps::Stride { start, len, step: -1 } => {
-                let out = &mut out[base + start + 1 - len..=base + start];
-                match items { [x] => out.fill(*x), _ => { for (o, &x) in out.iter_mut().rev().zip(&items[*k..][..len]) { *o = x } } }
-            }
-            // Every write lands on one position, so the last one wins.
-            Steps::Stride { start, len, step: 0 } => out[base + start] = item(*k + len - 1),
-            Steps::Stride { start, len, step } => {
-                let out = &mut out[base..];
-                checked_run(start, len, step, out.len());
-                // SAFETY: both endpoints were checked; every j is within the run.
-                for j in 0..len { unsafe { *out.get_unchecked_mut(start.wrapping_add_signed(step * j as isize)) = item(*k + j) } }
-            }
-            Steps::Rotated { shift, len, stride } => {
-                scatter_axis(out, items, base, &Steps::Stride { start: shift * stride, len: len - shift, step: stride as isize }, rest, k);
-                scatter_axis(out, items, base, &Steps::Stride { start: 0, len: shift, step: stride as isize }, rest, k);
-                return;
-            }
-            Steps::Padded { start, len, size, stride, edge } => {
-                let (before, lo, middle) = padded_parts(start, len, size);
-                // The middle writes as one regular run. Only the positions past the ends go through the edge mode.
-                let border = |out: &mut [T], from: i128, n: usize, k: &mut usize| {
-                    for j in 0..n { if let Some(q) = edged(edge, from + j as i128, size) { out[base + q * stride] = item(*k + j) } }
-                    *k += n;
-                };
-                border(out, start, before, k);
-                scatter_axis(out, items, base, &Steps::Stride { start: lo * stride, len: middle, step: stride as isize }, rest, k);
-                border(out, start + (before + middle) as i128, len - before - middle, k);
-                return;
-            }
-        }
-        *k += axis.len();
-        return;
-    }
+fn scatter_axis<T: Item>(out: &mut [T], items: &[T], base: usize, axis: &Steps, rest: &[Cow<Steps>], k: usize) {
     if let [inner] = rest {
         // A transposed matrix writes in tiles, as `transposed` reads one.
-        if let (&Steps::Stride { start: a, len: m, step: 1 }, &Steps::Stride { start: b, len: n, step }) = (axis, &**inner) {
-            if step > 1 && items.len() > 1 {
-                crate::linalg::transpose_into(&items[*k..], n, &mut out[base + a + b..], step as usize, [m, n], |x| x);
-                *k += m * n;
-                return;
-            }
+        if items.len() > 1 && let Some((start, m, n, stride)) = Steps::transposing(axis, inner) {
+            return crate::linalg::transpose_into(&items[k..], n, &mut out[base + start..], stride, [m, n], |x| x);
         }
-        if let Steps::Stride { start: b, len: n, step } = **inner {
-            // Rows longer than `RUN` write along a slice each.
-            if step == 1 && n > RUN {
-                axis.for_each(|r, o| { if let Some(o) = o { row(&mut out[base + o + b..][..n], items, *k + r * n) } });
-                *k += axis.len() * n;
-                return;
-            }
+        match (axis, &**inner) {
             // Cells at a table of starts, each reaching items a stride apart, as columns are, write in blocks (`placed`), as `picked` reads them.
-            if let (Steps::Table(t), true) = (axis, step > 1) {
-                t.chunks(|j0, run| placed(out, items, base + b, run, n, step as usize, *k + j0 * n));
-                *k += axis.len() * n;
-                return;
+            (Steps::Table(t), &Steps::Stride { start: b, len: n, step }) if step > 1 => {
+                return t.chunks(|j0, run| placed(out, items, base + b, run, n, step as usize, k + j0 * n));
             }
+            // Rows longer than `RUN` write along a slice each.
+            (_, &Steps::Stride { start: b, len: n, step: 1 }) if n > RUN => {
+                return axis.for_each(|r, o| {
+                    if let Some(o) = o { row(&mut out[base + o + b..][..n], items, k + r * n) }
+                });
+            }
+            _ => {}
         }
     }
     // Each position along `axis` starts a cell of the same few items, where `rest` reaches from it, which `walk_into` reads in the same way (`short_cells`). Along a stride, `windows_into` moves each run of a cell's adjacent items as one block, so the loop over cells makes no call.
     if let Some(cell) = short_cells(rest, false) {
-        let width = cell.width();
         if let Steps::Stride { start: a, len: m, step } = *axis {
             // SAFETY: `windows_into` writes only units read from `items`, which hold items of `out`'s type.
-            runs!(cell.len, L => windows_into::<L, T::Unit>(unsafe { written_as(out) }, units(items), base + a, step, m, &cell, *k));
-            *k += m * width;
-            return;
+            return runs!(cell.len, L => windows_into::<L, T::Unit>(unsafe { written_as(out) }, units(items), base + a, step, m, &cell, k));
         }
-        match items {
+        let width = cell.width();
+        return match items {
             [x] => axis.for_each(|_, o| { if let Some(o) = o { for c in cell.offsets() { out[base + o + c] = *x } } }),
             _ => axis.for_each(|r, o| {
-                if let Some(o) = o {
-                    let items = &items[*k + r * width..][..width];
-                    for (&x, c) in items.iter().zip(cell.offsets()) { out[base + o + c] = x }
-                }
+                if let Some(o) = o { for (&x, c) in items[k + r * width..][..width].iter().zip(cell.offsets()) { out[base + o + c] = x } }
             }),
-        }
-        *k += axis.len() * width;
-        return;
+        };
     }
-    let width = Steps::count(rest);
-    axis.for_each(|_, o| match o { Some(o) => scatter_into(out, items, base + o, rest, k), None => *k += width });
+    if !rest.is_empty() {
+        let width = Steps::count(rest);
+        return axis.for_each(|r, o| { if let Some(o) = o { scatter_into(out, items, base + o, rest, k + r * width) } });
+    }
+    if axis.len() == 0 { return; }
+    match *axis {
+        Steps::Table(ref t) => {
+            if !t.put_into(out, base, items, k) {
+                t.chunks(|j0, run| {
+                    for (j, &o) in run.iter().enumerate() { if o != Steps::FILL { out[base + o] = nth(items, k + j0 + j) } }
+                })
+            }
+        }
+        Steps::Stride { start, len, step: 1 } => row(&mut out[base + start..][..len], items, k),
+        Steps::Stride { start, len, step: -1 } => {
+            let out = &mut out[base + start + 1 - len..=base + start];
+            match items { [x] => out.fill(*x), _ => { for (o, &x) in out.iter_mut().rev().zip(&items[k..][..len]) { *o = x } } }
+        }
+        Steps::Stride { start, len, step } => {
+            let out = &mut out[base..];
+            checked_run(start, len, step, out.len());
+            // SAFETY: both endpoints were checked; every j is within the run.
+            for j in 0..len { unsafe { *out.get_unchecked_mut(start.wrapping_add_signed(step * j as isize)) = nth(items, k + j) } }
+        }
+        Steps::Rotated { len, .. } => {
+            let mut k = k;
+            for piece in axis.pieces(0, len) {
+                scatter_axis(out, items, base, &piece, &[], k);
+                k += piece.len();
+            }
+        }
+        Steps::Padded { start, len, size, stride, edge } => {
+            let (before, lo, middle) = padded_parts(start, len, size);
+            // The middle writes as one regular run. Only the positions past the ends go through the edge mode.
+            let border = |out: &mut [T], positions: std::ops::Range<usize>| {
+                for j in positions { if let Some(q) = edged(edge, start + j as i128, size) { out[base + q * stride] = nth(items, k + j) } }
+            };
+            border(out, 0..before);
+            scatter_axis(out, items, base, &Steps::Stride { start: lo * stride, len: middle, step: stride as isize }, &[], k + before);
+            border(out, before + middle..len);
+        }
+    }
 }
+
 /// Writes the slice `out` from the items of `items` at `k` on, or from its only item when it holds one.
 #[inline]
 fn row<T: Copy>(out: &mut [T], items: &[T], k: usize) {
@@ -1516,17 +1503,19 @@ fn walk_into<T: Item>(d: &mut Vec<T>, s: &[T], fill: T, base: usize, steps: &[Co
 fn walk_axis<T: Item>(d: &mut Vec<T>, s: &[T], fill: T, base: usize, axis: &Steps, rest: &[Cow<Steps>]) {
     if let [inner] = rest {
         if let Some((start, m, n, stride)) = Steps::transposing(axis, inner) { return transposed(d, &s[base + start..], m, n, stride); }
-        // Cells picked from a matrix, as columns are: a table of starts, each reaching items a stride apart.
-        if let (Steps::Table(t), &Steps::Stride { start: b, len: n, step }) = (axis, &**inner) {
-            if step > 1 { t.chunks(|_, run| picked(&mut *d, s, base + b, fill, run, n, step as usize)); return; }
-        }
-        // One run of `n` adjacent items for each offset along `axis`, as windows give. A run longer than `RUN` copies as one slice.
-        if let Steps::Stride { start: b, len: n, step: 1 } = **inner {
-            if n > RUN {
-                d.reserve(axis.len() * n);
-                axis.for_each(|_, o| match o { Some(o) => d.extend_from_slice(&s[base + b + o..][..n]), None => d.extend(std::iter::repeat_n(fill, n)) });
-                return;
+        match (axis, &**inner) {
+            // Cells picked from a matrix, as columns are: a table of starts, each reaching items a stride apart.
+            (Steps::Table(t), &Steps::Stride { start: b, len: n, step }) if step > 1 => {
+                return t.chunks(|_, run| picked(&mut *d, s, base + b, fill, run, n, step as usize));
             }
+            // One run of `n` adjacent items for each offset along `axis`, as windows give. A run longer than `RUN` copies as one slice.
+            (_, &Steps::Stride { start: b, len: n, step: 1 }) if n > RUN => {
+                d.reserve(axis.len() * n);
+                return axis.for_each(|_, o| match o {
+                    Some(o) => d.extend_from_slice(&s[base + b + o..][..n]), None => d.extend(std::iter::repeat_n(fill, n))
+                });
+            }
+            _ => {}
         }
     }
     // Each offset along `axis` starts a copy of the same few items, where `rest` reaches from it, as windows give (`short_cells`). Each run of a cell's adjacent items moves as one block: along a stride through `windows`, straight into spare capacity, so the loop over starts makes no call, and along other axes through `cells_at`. Where an axis has fills, the fills go in first, which a missing start keeps. A cell's runs that read fills take their fill last (`Cell::filled`).
@@ -1542,13 +1531,11 @@ fn walk_axis<T: Item>(d: &mut Vec<T>, s: &[T], fill: T, base: usize, axis: &Step
             d.resize(start + axis.len() * width, fill);
             runs!(cell.len, L => cells_at::<L, T::Unit>(unsafe { written_as(&mut d[start..]) }, units(s), base, axis, &cell));
         }
-        cell.filled(&mut d[start..], fill);
-        return;
+        return cell.filled(&mut d[start..], fill);
     }
     if !rest.is_empty() {
         let width = Steps::count(rest);
-        axis.for_each(|_, o| match o { Some(o) => walk_into(d, s, fill, base + o, rest), None => d.extend(std::iter::repeat_n(fill, width)) });
-        return;
+        return axis.for_each(|_, o| match o { Some(o) => walk_into(d, s, fill, base + o, rest), None => d.extend(std::iter::repeat_n(fill, width)) });
     }
     if axis.len() == 0 { return; }
     // Each loop gets the source from `base` onwards by value, so that the compiler keeps its bounds in registers. A padded axis whose positions all lie outside an empty source reads nothing from it, whatever its base.
@@ -1558,27 +1545,11 @@ fn walk_axis<T: Item>(d: &mut Vec<T>, s: &[T], fill: T, base: usize, axis: &Step
         Steps::Stride { start, len, step: -1 } => d.extend(s[start + 1 - len..=start].iter().rev().copied()),
         Steps::Stride { start, len, step: 0 } => d.extend(std::iter::repeat_n(s[start], len)),
         Steps::Stride { start, len, step } => {
-            checked_run(start, len, step, s.len());
-            unsafe {
-                crate::slice::appended(d, len, |slots| {
-                    let item = std::convert::identity(
-                        #[inline(always)]
-                        |i: usize, slot: &mut MaybeUninit<T>| {
-                            // SAFETY: both endpoints were checked; every i is within the run.
-                            slot.write(*s.get_unchecked(start.wrapping_add_signed(step * i as isize)));
-                        },
-                    );
-                    // Fixed blocks expose independent strided loads to SLP.
-                    let (blocks, tail) = slots.as_chunks_mut::<4>();
-                    for (i, block) in blocks.iter_mut().enumerate() { for (j, slot) in block.iter_mut().enumerate() { item(i * 4 + j, slot); } }
-                    for (j, slot) in tail.iter_mut().enumerate() { item(blocks.len() * 4 + j, slot); }
-                })
-            };
+            let item = Cell { starts: [0; CELL], runs: 1, len: 1, rev: false, fills: 0 };
+            // SAFETY: `windows` writes only units read from `s`, which hold items of `d`'s type.
+            unsafe { crate::slice::appended(d, len, |slots| windows::<1, T::Unit>(written_as(slots), units(s), start, step, &item)) }
         }
-        Steps::Rotated { shift, len, stride } => {
-            walk_axis(d, s, fill, 0, &Steps::Stride { start: shift * stride, len: len - shift, step: stride as isize }, &[]);
-            walk_axis(d, s, fill, 0, &Steps::Stride { start: 0, len: shift, step: stride as isize }, &[]);
-        }
+        Steps::Rotated { len, .. } => { for piece in axis.pieces(0, len) { walk_axis(d, s, fill, 0, &piece, &[]) } }
         Steps::Padded { start, len, size, stride, edge } => {
             let (before, lo, middle) = padded_parts(start, len, size);
             // The middle walks as one regular run. Only the positions past the ends go through the edge mode.

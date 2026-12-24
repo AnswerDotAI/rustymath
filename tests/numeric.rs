@@ -654,6 +654,17 @@ mod operation {
         });
     }
 
+    /// A kernel admits the errors that its arguments can raise: an integer overflow from a zero divisor, and a NaN from outside a function's domain, though the range of its results there is one number.
+    #[test]
+    fn kernels_admit_the_errors_that_their_arguments_can_raise() {
+        use rustymath::{buffer::FloatWidth, facts::Op};
+        let (int, float) = (DType::Integer(Width::I32), DType::Float(FloatWidth::F64));
+        for (op, dtype, lo, hi) in [(Op::Reciprocal, int, 0., 9.), (Op::Sqrt, float, -4., 0.), (Op::Ln, float, -4., -1.), (Op::Acos, float, 1., 2.)] {
+            let kernel = Kernel::of(op, Variant::checked(dtype), &[dtype]).unwrap().unwrap();
+            assert!(kernel.may_raise_on(&[Range { lo, hi }]), "{op:?}");
+        }
+    }
+
     #[test]
     fn native_operations_use_input_kinds_and_run_settings() {
         use rustymath::{Add, Binom, Bitwise, Exp, Subtract, tolerant::{Residue, Tolerance}};

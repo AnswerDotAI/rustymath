@@ -630,8 +630,8 @@ impl Formulas for LogNormal {
     fn cdf_many<F: Native>(&self, x: Arg<'_, F>, n: usize, out: &mut [MaybeUninit<F>]) -> bool {
         let (line, half) = (self.normal().erfc_line(), F::narrow(0.5));
         composed(
-            x, n, out, #[inline(always)] move |x| line(ln(x)), through(Erfc, crate::special::erfc_slice), #[inline(always)]
-            move |x, e| if x <= F::zero() { F::zero() } else { half * e })
+            x, n, out, #[inline(always)] move |x| line(ln(x)), through(Erfc, crate::special::erfc_slice),
+            #[inline(always)] move |x, e| if x <= F::zero() { F::zero() } else { half * e })
     }
     #[inline(always)]
     fn quantile_many<F: Native>(&self, p: Arg<'_, F>, n: usize, out: &mut [MaybeUninit<F>]) -> bool {

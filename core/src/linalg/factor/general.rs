@@ -75,35 +75,12 @@ fn hessenberg<T: Scalar>(h: &mut [T], n: usize, ld: usize) -> (Vec<T>, Vec<T>) {
     (w, taus)
 }
 
-/// The row where the active block that holds row `i` starts, searching up to row `l`: the row below the last negligible subdiagonal item, by Ahues and Tisseur's conservative test as LAPACK applies it, or `l`. `mag` measures an item and `sub` a subdiagonal one. The complex reduction keeps its subdiagonal real and measures it by its real part, as `zlahqr` does.
-fn split<T: Copy + std::ops::Sub<Output = T>, R: Native>(
-    h: &[T], ld: usize, n: usize, l: usize, i: usize, [smlnum, ulp]: [R; 2], mag: impl Fn(T) -> R, sub: impl Fn(T) -> R) -> usize {
-    let mut k = i;
-    while k > l {
-        let s = h[k * ld + k - 1];
-        if mag(s) <= smlnum { break; }
-        let mut tst = mag(h[(k - 1) * ld + k - 1]) + mag(h[k * ld + k]);
-        if tst == R::zero() { if k >= 2 { tst = tst + sub(h[(k - 1) * ld + k - 2]) } if k + 1 < n { tst = tst + sub(h[(k + 1) * ld + k]) } }
-        if sub(s) <= ulp * tst {
-            let (s, sup) = (mag(s), mag(h[(k - 1) * ld + k]));
-            let (ab, ba) = (s.max(sup), s.min(sup));
-            let (d, e) = (mag(h[k * ld + k]), mag(h[(k - 1) * ld + k - 1] - h[k * ld + k]));
-            let (aa, bb) = (d.max(e), d.min(e));
-            let t = aa + ab;
-            if ba * (ab / t) <= smlnum.max(ulp * (bb * (aa / t))) { break; }
-        }
-        k -= 1;
-    }
-    k
-}
-
 /// Reduces the upper Hessenberg matrix `h`, whose rows start `ld` items apart, to real Schur form by Francis double-shift QR iterations, as LAPACK's `dlahqr` does. Gives the real and imaginary parts of the eigenvalues. Where `wantt` is true, each iteration transforms the whole of `h`. Each reflection and rotation then also acts on the rows of `zt`, which hold Qᵀ on entry and Zᵀ on exit. Where `wantt` is false, `zt` is empty. Each iteration then transforms only the rows and columns it still acts on. Each converged 2×2 block takes the standard form that `standard` gives. `None` where a block takes more than `30 max(10, n)` iterations.
 fn francis<T: Native>(h: &mut [T], ld: usize, zt: &mut [T], n: usize, wantt: bool) -> Option<(Vec<T>, Vec<T>)> {
     let (zero, one, two) = (T::zero(), T::one(), T::one() + T::one());
     let (mut wr, mut wi) = (vec![zero; n], vec![zero; n]);
     if n == 0 { return Some((wr, wi)); }
-    let (ulp, safmin) = (T::epsilon(), T::min_positive_value());
-    let smlnum = safmin * (T::narrow(n as f64) / ulp);
+    let (ulp, small) = (T::epsilon(), negligible(h.iter().map(|x| x.abs())));
     let (dat1, dat2) = (T::narrow(0.75), T::narrow(-0.4375));
     let itmax = 30 * n.max(10);
     let (mut i1, mut i2) = (0, n - 1);
@@ -116,7 +93,7 @@ fn francis<T: Native>(h: &mut [T], ld: usize, zt: &mut [T], n: usize, wantt: boo
         let mut l = 0;
         let mut its = 0;
         loop {
-            l = split(h, ld, n, l, i, [smlnum, ulp], |x: T| x.abs(), |x: T| x.abs());
+            l = (l + 1..=i).rev().find(|&k| h[k * ld + k - 1].abs() <= small).unwrap_or(l);
             if l > 0 { h[l * ld + l - 1] = zero }
             if l + 1 >= i { break; }
             its += 1;
@@ -316,47 +293,47 @@ fn standard<T: Native>(mut a: T, mut b: T, mut c: T, mut d: T) -> ([T; 4], [T; 4
 
 /// The eigenvectors of the quasi-triangular `n`×`n` Schur form `t`, whose eigenvalues are `values`, as the rows of an `n`×`n` matrix. A real eigenvalue's vector fills its own row. A complex pair's first row holds the real part of the vector for the eigenvalue with the positive imaginary part, and its second row the imaginary part. Each vector comes from back substitution in `t - λ I`, as LAPACK's `dtrevc` does it, with a divisor smaller than `ε` times `t`'s size raised to that. Complex quotients follow Smith's method, which never squares a divisor. A vector whose items grow past the square root of the largest float scales down, so that sums of its products never overflow.
 fn quasi_vectors<T: Native>(t: &[T], ld: usize, n: usize, values: &[Complex<T>]) -> Vec<T> {
-    let zero = T::zero();
+    let (zero, one) = (T::zero(), T::one());
+    // The first row of the diagonal block, of one row or two, that ends before row `end`.
+    let block = |end: usize| if end >= 2 && t[(end - 1) * ld + end - 2] != zero { end - 2 } else { end - 1 };
     let size = (0..n).fold(zero, |s, i| t[i * ld + i.saturating_sub(1)..i * ld + n].iter().fold(s, |s, x| s + x.abs()));
     let smin = (T::epsilon() * size).max(T::min_positive_value() * T::narrow(n as f64) / T::epsilon());
+    let raised = |d: Complex<T>| if d.norm() < smin { Complex::new(smin, zero) } else { d };
     let bound = T::max_value().sqrt();
     let mut x = vec![zero; n * n];
-    let mut k = n;
-    while k > 0 {
-        k -= 1;
-        // A complex pair's second eigenvalue, with the negative imaginary part, comes first on the way up.
-        let pair = values[k].im != zero;
-        let top = if pair { k - 1 } else { k };
-        let (xr, xi) = x[top * n..(k + 1) * n].split_at_mut(n);
+    let mut end = n;
+    while end > 0 {
+        let top = block(end);
+        // A real eigenvalue's vector has no imaginary part, so `xi` is empty.
+        let (xr, xi) = x[top * n..end * n].split_at_mut(n);
         let lambda = values[top];
-        if pair {
-            let (b, c) = (t[top * ld + k], t[k * ld + top]);
-            if b.abs() >= c.abs() { (xr[top], xi[k]) = (T::one(), values[top].im / b) } else { (xr[top], xi[k]) = (-values[top].im / c, T::one()) }
-        } else { xr[k] = T::one(); }
-        // Rows i to k are solved. Each step solves the row above them, or the 2×2 block that ends there.
+        if end - top == 2 {
+            let (b, c) = (t[top * ld + top + 1], t[(top + 1) * ld + top]);
+            (xr[top], xi[top + 1]) = if b.abs() >= c.abs() { (one, lambda.im / b) } else { (-lambda.im / c, one) };
+        } else { xr[top] = one }
+        // Rows i to end - 1 are solved. Each step solves the diagonal block above them.
         let mut i = top;
         while i > 0 {
-            let at = |p: usize, q: usize| Complex::new(t[p * ld + q], zero);
-            let raised = |d: Complex<T>| if d.norm() < smin { Complex::new(smin, zero) } else { d };
-            // A real eigenvalue's vector has no imaginary part to sum.
-            let r = |p: usize| {
-                let row = &t[p * ld + i..p * ld + k + 1];
-                Complex::new(-dot(row, &xr[i..=k]), if pair { -dot(row, &xi[i..=k]) } else { zero })
+            let p = block(i);
+            let sum = |p: usize| {
+                let row = &t[p * ld + i..p * ld + end];
+                Complex::new(-dot(row, &xr[i..end]), xi.get(i..end).map_or(zero, |xi| -dot(row, xi)))
             };
-            let block = i >= 2 && t[(i - 1) * ld + i - 2] != zero;
-            let (p, rows) = if block { (i - 2, 2) } else { (i - 1, 1) };
-            let solved = if block {
-                let q = i - 1;
-                let (a, b, c, d) = (at(p, p) - lambda, at(p, q), at(q, p), at(q, q) - lambda);
-                let (rp, rq, det) = (r(p), r(q), raised(a * d - b * c));
-                [(rp * d - b * rq).quotient(det), (a * rq - c * rp).quotient(det)]
-            } else { [r(p).quotient(raised(at(p, p) - lambda)), Complex::new(zero, zero)] };
-            for (row, x) in (p..p + rows).zip(solved) { xr[row] = x.re; if pair { xi[row] = x.im } }
+            let shifted = |p: usize| Complex::new(t[p * ld + p], zero) - lambda;
+            let solved = if i - p == 2 {
+                // Dividing the block by its largest item gives its determinant the scale of one item, as `smin` has.
+                let (a, b, c, d) = (shifted(p), t[p * ld + p + 1], t[(p + 1) * ld + p], shifted(p + 1));
+                let top = a.norm().max(d.norm()).max(b.abs()).max(c.abs());
+                let (a, b, c, d) = (a / top, b / top, c / top, d / top);
+                let (rp, rq, det) = (sum(p), sum(p + 1), raised((a * d - Complex::new(b * c, zero)) * top));
+                [(rp * d - rq * b).quotient(det), (a * rq - rp * c).quotient(det)]
+            } else { [sum(p).quotient(raised(shifted(p))), Complex::new(zero, zero)] };
+            for (row, x) in (p..i).zip(solved) { xr[row] = x.re; if let Some(xi) = xi.get_mut(row) { *xi = x.im } }
+            let largest = solved.iter().fold(zero, |m, x| m.max(x.re.abs()).max(x.im.abs()));
+            if largest > bound { for x in xr.iter_mut().chain(xi.iter_mut()) { *x = *x / largest } }
             i = p;
-            let largest = solved[..rows].iter().fold(zero, |m, x| m.max(x.re.abs()).max(x.im.abs()));
-            if largest > bound { let shrink = largest.recip(); for x in xr.iter_mut().chain(xi.iter_mut()) { *x = *x * shrink } }
         }
-        k = top;
+        end = top;
     }
     x
 }
@@ -400,8 +377,7 @@ fn single_shift<R: Native>(h: &mut [Complex<R>], ld: usize, zt: &mut [Complex<R>
     let zero = Complex::new(rzero, rzero);
     let mut w = vec![zero; n];
     if n == 0 { return Some(w); }
-    let (ulp, safmin) = (R::epsilon(), R::min_positive_value());
-    let smlnum = safmin * (R::narrow(n as f64) / ulp);
+    let (ulp, small) = (R::epsilon(), negligible(h.iter().map(|x| x.abs1())));
     let (dat1, half) = (R::narrow(0.75), R::narrow(0.5));
     let itmax = 30 * n.max(10);
     for i in 1..n {
@@ -422,7 +398,7 @@ fn single_shift<R: Native>(h: &mut [Complex<R>], ld: usize, zt: &mut [Complex<R>
         let mut l = 0;
         let mut its = 0;
         loop {
-            l = split(h, ld, n, l, i, [smlnum, ulp], |x: Complex<R>| x.abs1(), |x: Complex<R>| x.re.abs());
+            l = (l + 1..=i).rev().find(|&k| h[k * ld + k - 1].re.abs() <= small).unwrap_or(l);
             if l > 0 { h[l * ld + l - 1] = zero }
             if l >= i { break; }
             its += 1;

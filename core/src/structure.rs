@@ -915,8 +915,8 @@ impl Walk {
     }
     /// The axes of the copy that walk source axis `a`, in order.
     pub fn walking(&self, a: usize) -> impl Iterator<Item = usize> + '_ { (0..self.along.len()).filter(move |&r| self.along[r] == Some(a)) }
-    /// What the entries walking source axis `a`, of `n` items, read as windows, such as a copy's frames and the positions in each window: where the windows start, and each entry's length and move in positions. Each entry must be a `Stride` that steps forward by a whole number of positions. An axis that no entry walks reads position 0. `None` for any other entries, and where the windows don't lie inside the axis.
-    pub fn read(&self, a: usize, n: usize) -> Option<(usize, Vec<[usize; 2]>)> {
+    /// What the entries walking source axis `a`, of `n` items, read as windows, such as a copy's frames and the positions in each window: the range of positions that the windows cover, and each entry's length and move in positions. Each entry must be a `Stride` that steps forward by a whole number of positions. An axis that no entry walks reads position 0. `None` for any other entries, and where the windows don't lie inside the axis.
+    pub fn read(&self, a: usize, n: usize) -> Option<(std::ops::Range<usize>, Vec<[usize; 2]>)> {
         let unit = self.strides[a];
         if unit == 0 { return None; }
         let (mut first, mut last, mut read) = (0, 0, Vec::new());
@@ -927,7 +927,7 @@ impl Walk {
             (first, last) = (first + start / unit, last + (len - 1) * moves);
             read.push([len, moves]);
         }
-        (first + last < n).then_some((first, read))
+        (first + last < n).then(|| (first..first + last + 1, read))
     }
     /// The leading windows read by this copy, as `[number, width, step]` per axis. The copy's axes must be frames, windows, then unchanged source axes. Each frame starts at 0.
     pub fn windows(&self, source: &[usize]) -> Option<Vec<[usize; 3]>> {
@@ -939,7 +939,8 @@ impl Walk {
             }
         (0..s).map(|a| {
             if self.along[a] != Some(a) || self.along[s + a] != Some(a) { return None; }
-            match self.read(a, source[a])? { (0, read) => match read[..] { [[n, moves], [w, 1]] => Some([n, w, moves]), _ => None }, _ => None }
+            let (rows, read) = self.read(a, source[a])?;
+            match read[..] { [[n, moves], [w, 1]] if rows.start == 0 => Some([n, w, moves]), _ => None }
         }).collect()
     }
     /// The transpose of a sum along a unit-step window axis: pad the sum's cotangent, read its windows with the window axis last, then add their sums through the remaining copy. Returns those three plans. The frame and window may lie on any source axis; other reads keep their positions.
@@ -947,9 +948,9 @@ impl Walk {
         let a = self.along.get(axis).copied().flatten()?;
         let others: Vec<_> = self.walking(a).filter(|&r| r != axis).collect();
         let &[frame] = others.as_slice() else { return None };
-        let (first, read) = self.read(a, source[a])?;
+        let (rows, read) = self.read(a, source[a])?;
         if read.iter().any(|&[_, step]| step != 1) { return None; }
-        let (width, len) = (self.steps[axis].len(), 1 + read.iter().map(|&[n, _]| n - 1).sum::<usize>());
+        let (width, len) = (self.steps[axis].len(), rows.len());
         let at = frame - usize::from(axis < frame);
         let shape: Vec<_> = self.steps.iter().enumerate().filter(|&(r, _)| r != axis).map(|(_, s)| s.len()).collect();
         let widths: Vec<_> = (0..shape.len()).map(|r| if r == at { (width - 1, width - 1) } else { (0, 0) }).collect();
@@ -964,7 +965,8 @@ impl Walk {
         let mut rest = shape;
         rest[at] = len;
         let steps_back = self.steps.iter().enumerate().filter(|&(r, _)| r != axis)
-            .map(|(r, s)| if r == frame { Steps::Stride { start: first * self.strides[a], len, step: self.strides[a] as isize } } else { s.clone() }).collect();
+            .map(|(r, s)| if r == frame { Steps::Stride { start: rows.start * self.strides[a], len, step: self.strides[a] as isize } } else { s.clone() })
+            .collect();
         Some((padded, Plan { layout: windows.into(), steps }, Plan { layout: rest.into(), steps: Steps::with_base(self.base, steps_back) }))
     }
     /// The transpose of unit-step leading windows as an axis order and copies to sum. The copies read the reordered windows back to the source, with zero at missing positions.
@@ -1016,49 +1018,46 @@ impl Slide {
         // An axis of the copy that walks no source axis holds one item.
         if walk.base != 0 || walk.steps.iter().zip(&walk.along).any(|(s, a)| a.is_none() && s.len() != 1) { return None; }
         let reads = (0..source.len()).map(|a| walk.read(a, source[a])).collect::<Option<Vec<_>>>()?;
-        let moves: Vec<usize> = walk.steps.iter().zip(&walk.along).map(|(s, a)| match (s, a) {
-            (Steps::Stride { step, .. }, Some(a)) => *step as usize / walk.strides[*a], _ => 0
-        }).collect();
+        // The positions along its source axis that each step along axis `r` of the copy moves.
+        let moves = |r: usize| match (&walk.steps[r], walk.along[r]) { (Steps::Stride { step, .. }, Some(a)) => *step as usize / walk.strides[a], _ => 0 };
         let count = |range: std::ops::Range<usize>| crate::layout::count(&source[range]);
-        /// A fold along source axis `axis`: the first row and the number of rows that it reads there, the positions between its windows' starts, and their width.
-        struct Fold { axis: usize, first: usize, len: usize, every: usize, width: usize }
+        /// A fold along source axis `axis`: the rows that it reads there, the positions between its windows' starts, and their width.
+        struct Fold { axis: usize, rows: std::ops::Range<usize>, every: usize, width: usize }
         let mut folds = axes.iter().map(|&k| {
                 let (axis, width) = (walk.along[k]?, shape[k]);
-                if width < 2 || moves[k] != 1 || walk.walking(axis).count() < 2 { return None; }
-                let others: Vec<usize> = walk.walking(axis).filter(|&r| r != k).map(|r| moves[r]).collect();
+                let others: Vec<usize> = walk.walking(axis).filter(|&r| r != k).map(moves).collect();
+                if width < 2 || moves(k) != 1 || others.is_empty() { return None; }
                 let every = if others.iter().all(|&m| m == 1) { 1 } else if others.iter().all(|&m| m % width == 0) { width } else { return None; };
-                let (start, read) = &reads[axis];
-                let len = 1 + read.iter().map(|&[n, m]| (n - 1) * m).sum::<usize>();
+                let read = &reads[axis].0;
                 // A source axis before the fold's means that the fold reads every row of its axis.
-                let (first, len) = if count(0..axis) == 1 { (*start, len) } else { (0, source[axis]) };
-                ((start - first) % every == 0 && len % every == 0).then_some(Fold { axis, first, len, every, width })
+                let rows = if count(0..axis) == 1 { read.clone() } else { 0..source[axis] };
+                ((read.start - rows.start) % every == 0 && rows.len() % every == 0).then_some(Fold { axis, rows, every, width })
             })
             .collect::<Option<Vec<_>>>()?;
         folds.sort_unstable_by_key(|f| f.axis);
         let (region, dims) = match &folds[..] {
-            &[Fold { axis, first, len, every, width }] => {
-                let (outer, inner) = (count(0..axis), walk.strides[axis]);
-                let region = if outer == 1 { first * inner..(first + len) * inner } else { 0..count(0..source.len()) };
-                (region, if every == 1 { vec![outer, len, inner] } else { vec![outer * len / width, width, inner] })
+            [Fold { axis, rows, every, width }] => {
+                let (outer, inner) = (count(0..*axis), walk.strides[*axis]);
+                let dims = if *every == 1 { vec![outer, rows.len(), inner] } else { vec![outer * rows.len() / width, *width, inner] };
+                (rows.start * inner..outer * rows.end * inner, dims)
             }
             [a, b] => {
-                if a.axis == b.axis || folds.iter().any(|f| f.first != 0 || f.len != source[f.axis]) { return None; }
-                let dims = vec![count(0..a.axis), a.len, count(a.axis + 1..b.axis), b.len, count(b.axis + 1..source.len())];
+                if a.axis == b.axis || folds.iter().any(|f| f.rows != (0..source[f.axis])) { return None; }
+                let dims = vec![count(0..a.axis), a.rows.len(), count(a.axis + 1..b.axis), b.rows.len(), count(b.axis + 1..source.len())];
                 if dims[4] < 2 { return None; }
                 (0..count(0..source.len()), dims)
             }
             _ => return None,
         };
         let mut folded = source.to_vec();
-        for f in &folds { folded[f.axis] = (f.len - f.width) / f.every + 1; }
+        for f in &folds { folded[f.axis] = (f.rows.len() - f.width) / f.every + 1; }
         let folded_strides = strides(&folded);
-        let mut started = vec![false; folded.len()];
         // Each table moves by its axis's moves, in starts along a folded axis, and the first of them along each source axis starts where the copy does.
         let tables = (0..shape.len()).filter(|r| !axes.contains(r)).map(|r| match walk.along[r] {
             Some(a) => {
-                let (every, first) = folds.iter().find(|f| f.axis == a).map_or((1, 0), |f| (f.every, f.first));
-                let start = if std::mem::replace(&mut started[a], true) { 0 } else { (reads[a].0 - first) / every };
-                Steps::Stride { start: start * folded_strides[a], len: shape[r], step: (moves[r] / every * folded_strides[a]) as isize }
+                let (every, first) = folds.iter().find(|f| f.axis == a).map_or((1, 0), |f| (f.every, f.rows.start));
+                let start = if walk.walking(a).find(|q| !axes.contains(q)) == Some(r) { (reads[a].0.start - first) / every } else { 0 };
+                Steps::Stride { start: start * folded_strides[a], len: shape[r], step: (moves(r) / every * folded_strides[a]) as isize }
             }
             None => Steps::Stride { start: 0, len: shape[r], step: 0 },
         }).collect();

@@ -50,8 +50,8 @@ fn exp_fast<R: Native>(x: R) -> R {
 pub(crate) fn exp_slice<R: Native>(
     _: &Exp, _: &crate::recipe::NativeOps<{ crate::FUSED }>, [x]: [Arg<'_, R>; 1], n: usize, out: &mut [MaybeUninit<R>]) -> bool {
     each_usual(
-        x, n, out, (usual, exp_fast), (#[inline(always)] |x: R| x < R::narrow(if R::WIDE { -746.0 } else { -105.0 }), |_| R::zero()), #[inline(always)]
-        |x| Total(exp::<_, { crate::FUSED }>(x)))
+        x, n, out, (usual, exp_fast), (#[inline(always)] |x: R| x < R::narrow(if R::WIDE { -746.0 } else { -105.0 }), |_| R::zero()),
+        #[inline(always)] |x| Total(exp::<_, { crate::FUSED }>(x)))
 }
 
 /// e^x × 2^k, for a whole k.

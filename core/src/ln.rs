@@ -127,8 +127,8 @@ pub(crate) fn logb_many<R: Native, const MATHISH: bool>([b, x]: [Arg<'_, R>; 2],
                 each!([b, x], n, out, |[_, x]| if x == R::one() { R::zero() } else { log::<_, { crate::FUSED }>(x, to) / d })
             } else if d == R::one() {
                 each_usual(
-                    x, n, out, (usual, #[inline(always)] |x| log_of::<_, { crate::FUSED }>(x.split(), to),), none(), #[inline(always)]
-                    |x| log::<_, { crate::FUSED }>(x, to))
+                    x, n, out, (usual, #[inline(always)] |x| log_of::<_, { crate::FUSED }>(x.split(), to),), none(),
+                    #[inline(always)] |x| log::<_, { crate::FUSED }>(x, to))
             } else { each!([b, x], n, out, |[_, x]| log::<_, { crate::FUSED }>(x, to) / d) }
         }
         (Arg::Many(bs), Arg::One(c)) => {

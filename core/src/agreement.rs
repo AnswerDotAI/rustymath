@@ -548,19 +548,29 @@ impl<'s> Read<'s> {
         if map.fills() { return None; }
         Some((self.walkable(input, map, self.plan.len())?.view, map))
     }
+    /// The one item, as an `A`, that every position of `missing`, the plan of `map`'s misses, reads: the dtype's fill, an index plan's one value, or a source's first item. Misses that no position may reach give the dtype's fill where `map` has none. `None` for any other plan, where an index value doesn't convert, and where the source holds another dtype or starts past its first item.
+    fn fill_item<A: crate::buffer::Cast>(&self, missing: &ReadPlan, map: &Mapping) -> Option<A> {
+        let source = match missing.route() {
+            ReadRoute::Default => return Some(A::FILL), ReadRoute::Invalid => return (!map.fills()).then_some(A::FILL),
+            &ReadRoute::Index { base, step: 0 } => return A::cast(crate::buffer::View::Integers(crate::buffer::Ints::I64(&[base])), 0).ok(),
+            &ReadRoute::Input(source) if missing.len() == 1 => source,
+            ReadRoute::Map(read) if matches!(read.map, Mapping::Single) => { let &ReadRoute::Input(source) = read.input.route() else { return None }; source }
+            _ => return None
+        };
+        A::of(self.sources.get(source).filter(|binding| binding.start == 0)?.view)?.first().copied()
+    }
     /// Walks `map` over the one source that `input` reads, onto `output`, as `copied` walks a mapping, where every position that the walk reaches lies within the source's whole binding and `missing` reads one item, the walk's fill: `false` for any other read.
     fn walk_onto<T: crate::buffer::Cast>(
         &self, input: &ReadPlan, map: &Mapping, missing: &ReadPlan, range: Range<usize>, checked: bool, output: &mut Vec<T>) -> Result<bool, Error> {
         let Some(binding) = self.walkable(input, map, range.end) else { return Ok(false) };
-        let Some(fill) = Filled::of(missing).filter(|&fill| fill != Filled::Never || !map.fills()) else { return Ok(false) };
         let walked = Walked::from(map);
         if let Some(items) = T::of(binding.view) {
-            let Some(fill) = fill.item::<T>(self.sources) else { return Ok(false) };
+            let Some(fill) = self.fill_item::<T>(missing, map) else { return Ok(false) };
             copy_walked(&walked, items, range.start, range.len(), fill, output);
             return Ok(true);
         }
         with_dtype!(binding.view.dtype(), S => {
-            let Some(fill) = fill.item::<S>(self.sources) else { return Ok(false) };
+            let Some(fill) = self.fill_item::<S>(missing, map) else { return Ok(false) };
             let mut items = Vec::with_capacity(range.len());
             copy_walked(&walked, S::of(binding.view).expect("the view has its dtype"), range.start, range.len(), fill, &mut items);
             T::extend_cast(S::view(&items), items.len(), checked, output)?;
@@ -632,32 +642,6 @@ fn append_run<T: crate::buffer::Cast>(view: crate::buffer::View<'_>, stride: usi
     }
     if stride == 0 { output.resize(output.len() + len, kept(T::cast(view, 0), checked)?); return Ok(()); }
     T::extend_cast(view, len, checked, output)
-}
-
-/// The one item that every missing position of a walk reads, which `Filled::of` finds in the plan of a map's misses: the dtype's fill, an index plan's one value, or a source's first item. `Never` is a plan of misses that no position may reach, where the walk's fill goes unread.
-#[derive(Clone, Copy, PartialEq)]
-enum Filled { Fill, Value(i64), Source(usize), Never }
-
-impl Filled {
-    fn of(missing: &ReadPlan) -> Option<Self> {
-        match missing.route() {
-            ReadRoute::Default => Some(Self::Fill),
-            ReadRoute::Invalid => Some(Self::Never),
-            &ReadRoute::Index { base, step: 0 } => Some(Self::Value(base)),
-            &ReadRoute::Input(source) if missing.len() == 1 => Some(Self::Source(source)),
-            ReadRoute::Map(read) if matches!(&read.map, Mapping::Single) => match *read.input.route() {
-                ReadRoute::Input(source) => Some(Self::Source(source)), _ => None
-            },
-            _ => None,
-        }
-    }
-    /// The item as an `A`, where it is exactly one: `None` where an index value doesn't convert, or the source holds another dtype or no first item.
-    fn item<A: crate::buffer::Cast>(self, sources: &[Binding<'_>]) -> Option<A> {
-        match self {
-            Self::Fill | Self::Never => Some(A::FILL), Self::Value(value) => A::cast(crate::buffer::View::Integers(crate::buffer::Ints::I64(&[value])), 0).ok(),
-            Self::Source(source) => A::of(sources.get(source).filter(|binding| binding.start == 0)?.view)?.first().copied()
-        }
-    }
 }
 
 /// How a mapping's positions read the same items again (`Mapping::period`).

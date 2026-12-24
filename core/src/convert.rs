@@ -7,56 +7,12 @@ use num_traits::Bounded;
 pub trait Int: Copy + Sealed + sealed::Ways {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ConversionKind { Cast, Truncate, Bits, Keep, Floor }
+pub enum ConversionKind { Cast, Truncate, Keep, Floor }
 
 /// Resolved kinds include the working float width even when the other kind is a word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Conversion { pub input: crate::buffer::DType, pub output: crate::buffer::DType, pub kind: ConversionKind }
 
-macro_rules! conversion {
-    ($call:expr, $checked:expr, $tolerance:expr, $write:ident) => {{
-        use crate::{buffer::{DType, Element, FloatWidth, Width}, error::{Error, Kind}};
-        match ($call.kind, $call.input, $call.output) {
-            (ConversionKind::Floor, DType::Float(width), DType::Integer(to)) => with_width!(to, I => with_float_width!(width, F => {
-                crate::with_tolerance!($tolerance, |t| $write!(F, I, |x| Ok(floored(x, t))))
-            })),
-            (ConversionKind::Floor, DType::Integer(from), DType::Integer(to)) => {
-                with_width!(to, I => with_width!(from, S => $write!(S, I, |x| Ok(x as I))))
-            }
-            (ConversionKind::Floor | ConversionKind::Truncate, DType::Boolean, DType::Integer(to)) => {
-                with_width!(to, I => $write!(bool, I, |x| Ok(u8::from(x) as I)))
-            }
-            (ConversionKind::Truncate, DType::Float(width), DType::Integer(to)) => {
-                with_width!(to, I => with_float_width!(width, F => $write!(F, I, |x| Ok(saturated(x)))))
-            }
-            (ConversionKind::Cast | ConversionKind::Truncate, DType::Integer(from), DType::Integer(to)) => with_width!(to, I => with_width!(from, S => {
-                $write!(S, I, move |x| {
-                    if $checked { I::try_from(x).map_err(|_| Error::new(Kind::Overflow, "integer doesn't fit its converted dtype")) } else { Ok(x as I) }
-                })
-            })),
-            (ConversionKind::Truncate, input_type, DType::Character) if input_type.is_integral() => $write!(i64, char, move |x| {
-                match u32::try_from(x).ok().and_then(char::from_u32) {
-                    Some(x) => Ok(x), None if $checked => Err(Error::new(Kind::Domain, "result is not a Unicode character")), None => Ok(char::FILL)
-                }
-            }),
-            (ConversionKind::Bits, DType::Float(FloatWidth::F32), DType::Integer(Width::I64)) => {
-                $write!(f32, i64, |x| Ok(i64::from(x.to_bits())))
-            }
-            (ConversionKind::Bits, DType::Float(FloatWidth::F64), DType::Integer(Width::I64)) => {
-                $write!(f64, i64, |x| Ok(x.to_bits() as i64))
-            }
-            (ConversionKind::Bits, DType::Integer(_), DType::Float(FloatWidth::F32)) => {
-                $write!(i64, f32, |x| Ok(f32::from_bits(x as u32)))
-            }
-            (ConversionKind::Bits, DType::Integer(_), DType::Float(FloatWidth::F64)) => {
-                $write!(i64, f64, |x| Ok(f64::from_bits(x as u64)))
-            }
-            (ConversionKind::Keep, _, dtype) => with_dtype!(dtype, T => $write!(@keep T)),
-            (ConversionKind::Cast | ConversionKind::Floor | ConversionKind::Truncate, _, dtype) => with_dtype!(dtype, T => $write!(@cast T)),
-            _ => $write!(@unsupported),
-        }
-    }};
-}
 impl Conversion {
     pub fn validity<F: crate::Float, O: crate::recipe::Ops<F> + ?Sized>(self, o: &O, x: O::V) -> Option<(crate::error::Kind, O::B)> {
         use crate::buffer::{DType, Width};
@@ -107,35 +63,46 @@ impl Conversion {
     pub fn map_in<'a, 'b>(
         self, input: crate::agreement::Read<'_>, range: std::ops::Range<usize>, checked: bool, tolerance: crate::tolerant::Tolerance,
         scratch: Option<&'a mut crate::buffer::Scratch>, target: crate::buffer::MapOutput<'a, 'b>) -> Result<(), crate::error::Error> {
-        let mut output = crate::buffer::Output { target, result_dtype: self.output, checked, scratch };
+        use crate::{buffer::{DType, Element}, error::{Error, Kind}};
+        let out = &mut crate::buffer::Output { target, result_dtype: self.output, checked, scratch };
         macro_rules! write {
             ($s:ty, $t:ty, $convert:expr) => {
-                written::<$s, $t>(input, range, checked, &mut output, $convert)
+                written::<$s, $t>(input, range, checked, out, $convert)
             };
-            (@cast $t:ty) => {{
-                if let crate::buffer::MapOutput::Buffer(buffer) = &mut output.target
-                    && let Some(values) = <$t>::vec_mut(buffer)
-                {
-                    let (at, n) = (values.len(), range.len());
-                    if let Err(error) = input.append(range, checked, values) {
-                        crate::error::record(error);
-                        values.truncate(at);
-                        values.resize(at + n, <$t>::FILL);
-                    }
-                    Ok(())
-                } else {
-                    write!($t, $t, Ok)
-                }
-            }};
-            (@keep $t:ty) => {
-                kept_mapped::<$t>(self.input, input, range, checked, &mut output)
-            };
-            (@unsupported) => {{
-                output.target.fill(range.len());
-                Err(Error::new(Kind::Domain, "unsupported resolved conversion"))
-            }};
         }
-        crate::error::checked(|| conversion!(self, checked, tolerance, write))
+        crate::error::checked(|| match (self.kind, self.input, self.output) {
+            (ConversionKind::Keep, _, dtype) => with_dtype!(dtype, T => kept_mapped::<T>(self.input, input, range, checked, out)),
+            (ConversionKind::Floor, DType::Float(width), DType::Integer(to)) => {
+                with_width!(to, I => with_float_width!(width, F => crate::with_tolerance!(tolerance, |t| write!(F, I, |x| Ok(floored(x, t))))))
+            }
+            (ConversionKind::Truncate, DType::Float(width), DType::Integer(to)) => {
+                with_width!(to, I => with_float_width!(width, F => write!(F, I, |x| Ok(saturated(x)))))
+            }
+            (kind, DType::Integer(from), DType::Integer(to)) => {
+                let checked = checked && kind != ConversionKind::Floor;
+                with_width!(to, I => with_width!(from, S => write!(S, I, move |x| {
+                    if checked { I::try_from(x).map_err(|_| Error::new(Kind::Overflow, "integer doesn't fit its converted dtype")) } else { Ok(x as I) }
+                })))
+            }
+            (ConversionKind::Truncate, input_type, DType::Character) if input_type.is_integral() => write!(i64, char, move |x| {
+                match u32::try_from(x).ok().and_then(char::from_u32) {
+                    Some(x) => Ok(x),
+                    None if checked => Err(Error::new(Kind::Domain, "result is not a Unicode character")),
+                    None => Ok(char::FILL),
+                }
+            }),
+            (_, _, dtype) => with_dtype!(dtype, T => {
+                let buffer = if let crate::buffer::MapOutput::Buffer(buffer) = &mut out.target { T::vec_mut(buffer) } else { None };
+                let Some(values) = buffer else { return write!(T, T, Ok) };
+                let (at, n) = (values.len(), range.len());
+                if let Err(error) = input.append(range, checked, values) {
+                    crate::error::record(error);
+                    values.truncate(at);
+                    values.resize(at + n, T::FILL);
+                }
+                Ok(())
+            }),
+        })
     }
 }
 
