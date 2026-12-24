@@ -39,6 +39,10 @@ impl EventKind {
 #[derive(Clone, Debug)]
 pub struct Record { pub kind: EventKind, pub route: Route, pub reason: &'static str, pub calls: usize, pub items: usize, pub site: Option<String> }
 
+impl Record {
+    fn key(&self) -> (EventKind, Route, &str, Option<&str>) { (self.kind, self.route, self.reason, self.site.as_deref()) }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Column { Text, Count, Truth }
 pub type Table = (&'static str, &'static [(&'static str, Column)]);
@@ -91,18 +95,14 @@ impl Event {
 #[derive(Clone, Default)]
 pub struct Report { pub records: Vec<Event> }
 impl Report {
+    /// Adds `event`, counting a route event in the row that already has its kind, route, reason and site.
     pub fn record(&mut self, event: Event) {
-        if let Event::Route(r) = &event {
-            if let Some(existing) = self.records.iter_mut().find_map(|event| match event {
-                Event::Route(existing) if existing.kind == r.kind && existing.route == r.route && existing.reason == r.reason && existing.site == r.site => {
-                    Some(existing)
-                }
-                _ => None,
-            }) {
-                existing.calls += r.calls;
-                existing.items += r.items;
-                return;
-            }
+        if let Event::Route(new) = &event && let Some(row) = self.records.iter_mut().find_map(|e| match e {
+            Event::Route(row) if row.key() == new.key() => Some(row), _ => None
+        }) {
+            row.calls += new.calls;
+            row.items += new.items;
+            return;
         }
         self.records.push(event);
     }

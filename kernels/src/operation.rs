@@ -163,8 +163,7 @@ impl<K: crate::facts::Formula<N>, const N: usize> Application for Definition<K, 
         let Ok(args) = ranges.try_into() else { return true; };
         // A float result raises only outside the domain that the formula declares (`Formula::domain`): range arithmetic can't show that a result isn't NaN.
         if matches!(variant.dtype, DType::Float(_)) && self.object.domain(variant.dtype, args).is_some() { return false; }
-        self.object.emit_valid::<f64, _>(variant, &crate::recipe::RangeOps(variant.dtype), args, self.object.range(args))
-            .is_some_and(|(_, valid)| valid != Some(true))
+        self.object.emit_valid::<f64, _>(variant, &crate::recipe::RangeOps(variant.dtype), args, Range::ANY).is_some_and(|(_, valid)| valid != Some(true))
     }
     fn partials(
         &self, ops: &dyn crate::recipe::Ops<f64, V = crate::facts::Slot, B = crate::facts::Slot, I = crate::facts::Slot, W = crate::facts::Slot>,

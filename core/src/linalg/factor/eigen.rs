@@ -25,69 +25,53 @@ pub(in crate::linalg) fn native<T: Tiled>(a: &[T], n: usize, vectors: bool) -> O
         implicit_ql(&mut d, &mut e, &mut vt, n)?;
         vt
     };
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| d[i].partial_cmp(&d[j]).unwrap_or(Ordering::Equal));
+    let order = order_by(n, |i| d[i]);
     let values = order.iter().map(|&i| scale.map_or(d[i], |s| d[i] / s)).collect();
     let vectors = if vt.is_empty() { Vec::new() } else { (0..n * n).map(|ij| vt[order[ij % n] * n + ij / n]).collect() };
     Some(Eigh { values, vectors })
 }
 
-/// Reduces the Hermitian matrix whose upper triangle `w` holds, row by row, to a real symmetric tridiagonal one, and gives its diagonal, its subdiagonal and each reflection's `τ`. Reflection `k` maps the column below row `k`'s diagonal, the conjugate of the row's items after it, to a real multiple of its first unit vector. Its vector is 1 at column `k + 1`, and `w` keeps the rest of it in row `k`, from column `k + 2`. Each reflection then updates the upper triangle below its row from both sides, as a rank-two update. That update needs `τ B v`, where B is the matrix below and to the right of row `k`. One pass over B's rows applies reflection `k`'s update and accumulates the next reflection's `τ B v`. B is then read once for each reflection. `summed_rows` splits each pass's rows across threads.
+/// Reduces the Hermitian matrix whose upper triangle `w` holds, row by row, to a real symmetric tridiagonal one, and gives its diagonal, its subdiagonal and each reflection's `τ`. Reflection `j` maps the column below row `j`'s diagonal, the conjugate of the row's items after it, to a real multiple of its first unit vector. Its vector is 1 at column `j + 1`, and `w` keeps the rest of it in row `j`, from column `j + 2`. Each reflection then updates the upper triangle below its row from both sides, as a rank-two update. That update needs `τ B v`, where B is the matrix below and to the right of the reflection's row. One pass over B's rows applies a reflection's update and accumulates the next reflection's `τ B v`. B is then read once for each reflection. `summed_rows` splits each pass's rows across threads.
 fn tridiagonal<T: Tiled>(w: &mut [T], n: usize) -> (Vec<T::Real>, Vec<T::Real>, Vec<T>) {
     let zero = T::Real::zero();
     let (mut d, mut e, mut taus) = (vec![zero; n], vec![zero; n], vec![T::zero(); n.saturating_sub(1)]);
-    if n == 0 { return (d, e, taus); }
-    let (mut v, mut y, mut v2, mut y2) = (vec![T::zero(); n], vec![T::zero(); n], vec![T::zero(); n], vec![T::zero(); n]);
-    let mut parts = Vec::new();
-    if n > 1 {
-        // Reflection 0 takes a pass of its own for its τ B v.
-        let (head, rest) = w.split_at_mut(n);
-        taus[0] = householder_row(&mut head[1..], &mut e[0], &mut v[..n - 1]);
-        if taus[0] != T::zero() {
-            summed_rows(&mut rest[..(n - 1) * n], n, n - 1, &mut y[..n - 1], &mut parts, |i, items, sums| symmetric_row(sums, &v[..n - 1], &items[1 + i..], i));
-            for t in &mut y[..n - 1] { *t = taus[0] * *t }
-        }
-    }
-    for k in 0..n - 1 {
-        d[k] = w[k * n + k].re();
-        let (m, tau) = (n - k - 1, taus[k]);
-        let rest = &mut w[(k + 1) * n..];
+    // The previous reflection: its τ, its vector and its τ B v.
+    let (mut tau, mut v, mut y) = (T::zero(), vec![T::zero(); n], vec![T::zero(); n]);
+    let (mut next_v, mut next_y, mut parts) = (v.clone(), y.clone(), Vec::new());
+    for j in 0..n {
+        let (m, b) = (n - j, &mut w[j * n..]);
         // B ← B - v uᴴ - u vᴴ, where u = y - (τ/2)(yᴴv) v. B's first row updates first, because the next reflection comes from it.
         if tau != T::zero() {
             let alpha = -(tau * dotc(&y[..m], &v[..m])).div_real(T::Real::one() + T::Real::one());
             axpy(&mut y[..m], alpha, &v[..m]);
-            let row = &mut rest[k + 1..n];
-            axpyc(row, -v[0], &y[..m]);
-            axpyc(row, -y[0], &v[..m]);
+            axpyc(&mut b[j..n], -v[0], &y[..m]);
+            axpyc(&mut b[j..n], -y[0], &v[..m]);
         }
-        let tau2 = if m > 1 { householder_row(&mut rest[k + 2..n], &mut e[k + 1], &mut v2[..m - 1]) } else { T::zero() };
-        if m > 1 { taus[k + 1] = tau2 }
-        if tau2 != T::zero() { y2[..m - 1].fill(T::zero()) }
+        d[j] = b[j].re();
+        if m == 1 { break; }
+        // The reflection maps the column below the diagonal, whose items are the conjugates of the row's.
+        let x = &mut b[j + 1..n];
+        for z in x.iter_mut() { *z = z.conj() }
+        let next = reflector(x);
+        (e[j], taus[j]) = (x[0].re(), next);
+        next_v[..m - 1].copy_from_slice(x);
+        next_v[0] = T::one();
+        next_y[..m - 1].fill(T::zero());
         // B's row i + 1 is row i of the next reflection's B.
-        summed_rows(&mut rest[n..m * n], n, m - 1, &mut y2[..m - 1], &mut parts, |i, items, sums| {
-            let row = &mut items[k + 2 + i..];
+        summed_rows(&mut b[n..m * n], n, m - 1, &mut next_y[..m - 1], &mut parts, |i, items, sums| {
+            let row = &mut items[j + 1 + i..];
             if tau != T::zero() {
                 axpyc(row, -v[i + 1], &y[i + 1..m]);
                 axpyc(row, -y[i + 1], &v[i + 1..m]);
             }
-            if tau2 != T::zero() { symmetric_row(sums, &v2[..m - 1], row, i) }
+            if next != T::zero() { symmetric_row(sums, &next_v[..m - 1], row, i) }
         });
-        if tau2 != T::zero() { for t in &mut y2[..m - 1] { *t = tau2 * *t } }
-        std::mem::swap(&mut v, &mut v2);
-        std::mem::swap(&mut y, &mut y2);
+        for t in &mut next_y[..m - 1] { *t = next * *t }
+        tau = next;
+        std::mem::swap(&mut v, &mut next_v);
+        std::mem::swap(&mut y, &mut next_y);
     }
-    d[n - 1] = w[n * n - 1].re();
     (d, e, taus)
-}
-
-/// Turns `x`, a row's items after its diagonal, into a reflection of their conjugates, the column below the diagonal, as `reflector` does, and gives its `τ`. `e` takes the subdiagonal item, and `v` the reflection's vector, with its leading 1.
-fn householder_row<T: Scalar>(x: &mut [T], e: &mut T::Real, v: &mut [T]) -> T {
-    for z in x.iter_mut() { *z = z.conj() }
-    let tau = reflector(x);
-    *e = x[0].re();
-    v[0] = T::one();
-    v[1..].copy_from_slice(&x[1..]);
-    tau
 }
 
 /// Adds row `i` of a Hermitian matrix B to `y = B v`, where `row` holds the row's items from the diagonal on. Their conjugates after the diagonal also stand for column `i` below the diagonal.
@@ -111,15 +95,13 @@ pub(super) fn summed_rows<T: Tiled, F: Fn(usize, &mut [T], &mut [T]) + Sync>(
 /// Diagonalises the real symmetric tridiagonal matrix with diagonal `d` and subdiagonal `e` by implicit QL iterations, as EISPACK's `tql2` does. Each rotation also rotates two adjacent rows of `vt`, which starts as Qᵀ and ends as Vᵀ, unless `vt` is empty. `d` ends as the eigenvalues, in no particular order. `None` where an eigenvalue takes more than 30 iterations.
 fn implicit_ql<T: Scalar>(d: &mut [T::Real], e: &mut [T::Real], vt: &mut [T], n: usize) -> Option<()> {
     let (zero, one) = (T::Real::zero(), T::Real::one());
-    // The reduction to tridiagonal form makes errors as large as ε times the matrix's norm. Any subdiagonal item below that size is negligible. A test against the item's two neighbours alone never splits off the rounding noise that a low-rank matrix leaves.
-    let norm = d.iter().zip(e.iter()).map(|(x, y)| x.abs() + y.abs()).fold(zero, |m, r| if r.is_nan() || r > m { r } else { m });
-    let small = T::Real::epsilon() * norm;
+    let small = negligible(d.iter().zip(e.iter()).map(|(x, y)| x.abs() + y.abs()));
     for l in 0..n {
         let mut iterations = 0;
         loop {
             // The first negligible subdiagonal item at or after l splits off the block that holds d[l].
             let mut m = l;
-            // A NaN anywhere makes `small` NaN. A matrix holding one then runs out of iterations.
+            // A matrix holding a NaN runs out of iterations, because `small` is then NaN.
             while m + 1 < n && !(e[m].abs() <= small) { m += 1 }
             if m == l { break; }
             iterations += 1;
@@ -168,7 +150,9 @@ fn conquer<R: Native + Tiled<Real = R>>(d: &mut [R], e: &[R], leaf: usize) -> Op
         let mut st = identity(n);
         let mut e = [e, &[R::zero()]].concat();
         implicit_ql::<R>(d, &mut e, &mut st, n)?;
-        return Some(ascending(d, &st));
+        let order = order_by(n, |i| d[i]);
+        d.copy_from_slice(&rows_at(d, 1, &order));
+        return Some(rows_at(&st, n, &order));
     }
     let (n1, two) = (n / 2, R::one() + R::one());
     let rho = e[n1 - 1];
@@ -186,18 +170,8 @@ fn conquer<R: Native + Tiled<Real = R>>(d: &mut [R], e: &[R], leaf: usize) -> Op
     Some(merge(d, &z, rho.abs() * two, &s0, &s1, n1))
 }
 
-/// `d` in ascending order, with the rows of the `n`×`n` matrix `st` in the same order.
-fn ascending<R: Native>(d: &mut [R], st: &[R]) -> Vec<R> {
-    let n = d.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| d[i].partial_cmp(&d[j]).unwrap_or(Ordering::Equal));
-    let sorted: Vec<R> = order.iter().map(|&i| d[i]).collect();
-    d.copy_from_slice(&sorted);
-    order.iter().flat_map(|&i| st[i * n..(i + 1) * n].iter().copied()).collect()
-}
-
-/// One eigenvalue of a merge: a root of the secular equation, by its index among the kept items, or a deflated item, by its position.
-enum Source { Root(usize), Deflated(usize) }
+/// One eigenvalue or singular value of a merge: a root of the secular equation, by its index among the kept items, or a deflated item, by its position.
+pub(super) enum Source { Root(usize), Deflated(usize) }
 
 /// The eigen decomposition of `diag(d) + rho z zᵀ`, turned into the whole tridiagonal matrix's. The first `n1` items of `d` are the first half's eigenvalues, and the rest the second half's, each in ascending order. The rows of `s0` and `s1` hold the halves' unit eigenvectors. Gives the whole matrix's unit eigenvectors as rows, and leaves its eigenvalues in ascending order in `d`.
 fn merge<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], rho: R, s0: &[R], s1: &[R], n1: usize) -> Vec<R> {
@@ -240,7 +214,7 @@ fn merge<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], rho: R, s0: &[R], s1
             end += 1;
         }
         let x = &mut pz[start..end];
-        let norm = x.iter().fold(zero, |s, &v| v.mla::<FUSED>(v, s)).sqrt();
+        let norm = euclidean(x);
         if x.len() > 1 && norm != zero {
             let last = x.len() - 1;
             let beta = if x[last] < zero { norm } else { -norm };
@@ -254,7 +228,6 @@ fn merge<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], rho: R, s0: &[R], s1
     }
     let kept: Vec<usize> = (0..n).filter(|&i| pz[i] != zero).collect();
     let (dk, mut zk): (Vec<R>, Vec<R>) = kept.iter().map(|&i| (pd[i], pz[i])).unzip();
-    let k = kept.len();
     // Each kept item's eigenvalue is a root of the secular equation 1/ρ + Σ zᵢ²/(dᵢ - λ) = 0, between consecutive dᵢ, or above the last.
     let inverse = rho.recip();
     let f = |shift: R, mu: R| dk.iter().zip(&zk).fold(inverse, |s, (&di, &zi)| s + zi * (zi / ((di - shift) - mu)));
@@ -264,26 +237,9 @@ fn merge<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], rho: R, s0: &[R], s1
         s
     };
     let norm2 = zk.iter().fold(zero, |s, &v| v.mla::<FUSED>(v, s));
-    let mut roots = vec![(zero, zero); k];
-    crate::parallel::split(&mut roots, 1, &|first, out| {
-        for (j, root) in out.iter_mut().enumerate() {
-            let t = first + j;
-            let last = t + 1 == k;
-            *root = secular::root(&f, &four, dk[t], if last { dk[t] + rho * norm2 } else { dk[t + 1] }, last);
-        }
-        true
-    });
-    // Gu and Eisenstat's z: the vector for which the computed roots are exact eigenvalues. Its eigenvectors come out orthogonal.
-    crate::parallel::split(&mut zk, 1, &|first, out| {
-        for (j, z) in out.iter_mut().enumerate() {
-            let t = first + j;
-            let di = dk[t];
-            let mut product = roots[t].1 + (roots[t].0 - di);
-            for s in (0..k).filter(|&s| s != t) { product = product * ((roots[s].1 + (roots[s].0 - di)) / (dk[s] - di)) }
-            *z = if *z < zero { -product.abs().sqrt() } else { product.abs().sqrt() };
-        }
-        true
-    });
+    let roots = secular::roots(f, four, &dk, dk[dk.len() - 1] + rho * norm2);
+    let distance = |t: usize, s: usize| roots[s].1 + (roots[s].0 - dk[t]);
+    secular::refine(&mut zk, distance, |t, s| distance(t, s) / (dk[s] - dk[t]));
     let mut values: Vec<(R, Source)> = roots.iter().enumerate().map(|(t, &(shift, mu))| (shift + mu, Source::Root(t))).collect();
     values.extend((0..n).filter(|&i| pz[i] == zero).map(|i| (pd[i], Source::Deflated(i))));
     values.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
@@ -298,7 +254,7 @@ fn merge<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], rho: R, s0: &[R], s1
                 Source::Root(t) => {
                     let (shift, mu) = roots[t];
                     for (s, &i) in kept.iter().enumerate() { row[i] = zk[s] / ((dk[s] - shift) - mu) }
-                    let norm = row.iter().fold(zero, |s, &v| v.mla::<FUSED>(v, s)).sqrt();
+                    let norm = euclidean(&row);
                     for v in row.iter_mut() { *v = *v / norm }
                 }
             }

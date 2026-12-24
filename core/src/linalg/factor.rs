@@ -482,6 +482,22 @@ pub(crate) fn givens<R: Native>(y: R, z: R) -> (R, R, R) {
     if r == R::zero() { (R::one(), R::zero(), R::zero()) } else { (y / r, z / r, r) }
 }
 
+/// The size up to which an off-diagonal item of a reduced matrix is negligible: ε times the greatest of `sizes`, or NaN where one of them is NaN. The reduction makes errors that large. A test against the item's two neighbours alone never splits off the rounding noise that a low-rank matrix leaves.
+fn negligible<R: Native>(sizes: impl Iterator<Item = R>) -> R { R::epsilon() * sizes.fold(R::zero(), |m, r| if r.is_nan() || r > m { r } else { m }) }
+
+/// The square root of the sum of `x`'s squares.
+fn euclidean<R: Native>(x: &[R]) -> R { x.iter().fold(R::zero(), |s, &v| v.mla::<FUSED>(v, s)).sqrt() }
+
+/// The positions below `n` in ascending order of their keys.
+fn order_by<K: PartialOrd>(n: usize, key: impl Fn(usize) -> K) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| key(i).partial_cmp(&key(j)).unwrap_or(Ordering::Equal));
+    order
+}
+
+/// The rows of `a` that `order` lists, each of `n` items.
+fn rows_at<T: Copy>(a: &[T], n: usize, order: &[usize]) -> Vec<T> { order.iter().flat_map(|&k| &a[k * n..(k + 1) * n]).copied().collect() }
+
 /// The greatest `f(v)` over the items `v` of `x`, ignoring NaN, or 0 for an empty `x`.
 fn greatest<T: Copy, R: Native>(x: &[T], f: impl Fn(T) -> R) -> R { crate::reduce::folded(x, R::zero(), |t, v| f(v).maximum(t), R::maximum) }
 
@@ -792,15 +808,14 @@ fn cholesky_factor<T: Tiled>(a: &[T], n: usize) -> Option<Vec<T>> {
     Some(l)
 }
 
-/// Turns `x` into a Householder vector `v` with `v[0] = 1`, and gives `τ`, so that `I - τ̄ v vᴴ` maps `x` to a real multiple of its first unit vector. `x[0]` keeps that multiple and the rest of `x` keeps `v`, as LAPACK's `zlarfg` leaves them. Where `x` is zero after its first item, and that item is real, `τ` is 0.
+/// Turns `x` into a Householder vector `v` with `v[0] = 1`, and gives `τ`, so that `I - τ̄ v vᴴ` maps `x` to a real multiple of its first unit vector. `x[0]` keeps that multiple and the rest of `x` keeps `v`, as LAPACK's `zlarfg` leaves them. Where the squares of what the reflection would remove add up to less than the smallest normal number, too few digits are left to make it orthogonal. `τ` is then 0, and `x[0]` keeps its real part.
 fn reflector<T: Scalar>(x: &mut [T]) -> T {
     let (head, rest) = x.split_at_mut(1);
-    let (x0, below) = (head[0], dotc(rest, rest).re());
-    let zero = T::Real::zero();
-    if below == zero && x0.im() == zero { return T::zero(); }
-    let (re, im) = (x0.re(), x0.im());
-    let norm = re.mla::<FUSED>(re, im.mla::<FUSED>(im, below)).sqrt();
-    let beta = T::from_real(if re >= zero { -norm } else { norm });
+    let (x0, re) = (head[0], head[0].re());
+    let removed = x0.im().mla::<FUSED>(x0.im(), dotc(rest, rest).re());
+    if removed < T::Real::min_positive_value() { head[0] = T::from_real(re); return T::zero(); }
+    let norm = re.mla::<FUSED>(re, removed).sqrt();
+    let beta = T::from_real(if re >= T::Real::zero() { -norm } else { norm });
     let scale = (x0 - beta).reciprocal();
     for v in rest.iter_mut() { *v = *v * scale }
     head[0] = beta;

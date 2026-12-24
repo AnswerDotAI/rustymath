@@ -32,8 +32,7 @@ impl Array {
     fn detach(&mut self) {
         if self.is_compact() { return; }
         let buffer = self.view().cast(self.dtype()).expect("an array reads at its own dtype").into_buffer();
-        self.sources = Arc::from([Arc::new(buffer)]);
-        self.plan = ReadPlan::input(0, self.len());
+        *self = Self::new(self.layout.clone(), buffer).expect("a cast keeps an array's length");
     }
     /// Compact storage with no retained items outside this array, reusing a uniquely held allocation.
     pub fn into_compact(mut self) -> (Layout, Buffer) {

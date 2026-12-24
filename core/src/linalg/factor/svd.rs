@@ -1,7 +1,7 @@
 //! The SVD, as LAPACK's `dgebrd`/`zgebrd`, `dorgbr`/`zungbr` and `dbdsqr` compute it. Householder reflections from the left and the right reduce the matrix to a real upper bidiagonal one. The Golub-Kahan form of the QR algorithm then drives its superdiagonal to zero. Each rotation of two columns of the bidiagonal matrix also rotates two rows of Vᵀ, and each rotation of two rows rotates two rows of Uᵀ, so the rotations read contiguous memory, as `eigen`'s do. Each right reflection of a complex matrix maps the conjugate of its row, as in LAPACK's `zgebrd`. The same sweeps then diagonalise its real bidiagonal matrix, rotating complex rows by real rotations. A wide matrix is replaced by its conjugate transpose, which `tall_svd` reduces first where it is tall.
 //!
 //! Above `SVD_SPLIT` columns, divide and conquer gives the bidiagonal matrix's singular vectors, and the reflections apply to them without forming Q, as LAPACK's `dbdsdc` and `dormbr` do. The recursion, the deflation and the arrow matrix's SVD follow faer's `bidiag_svd.rs`, and share `secular::root` with `eigen`'s divide and conquer. See `THIRD-PARTY.md`.
-use super::*;
+use super::{eigen::Source, *};
 
 /// The native thin SVD `a = U Σ Vᴴ` of the finite, nonempty `m`×`n` matrix `a`, which `Tiled::svd` uses off macOS, as `(U, s, V)`. It gives the singular vectors only where `vectors` is true, and `None` where the QR algorithm doesn't converge.
 pub(in crate::linalg) fn native<T: Tiled>(a: &[T], [m, n]: [usize; 2], vectors: bool) -> Option<(Vec<T>, Vec<T::Real>, Vec<T>)> where
@@ -24,6 +24,9 @@ fn bidiagonal_svd<T: Tiled>(a: &[T], [m, n]: [usize; 2], vectors: bool) -> Optio
     let top = greatest(&d, |x: T::Real| x.abs()).max(greatest(&e, |x: T::Real| x.abs()));
     let unit = if top > T::Real::zero() && top.is_finite() { unit_scale(top) } else { None };
     if let Some(u) = unit { for x in d.iter_mut().chain(&mut e) { *x = *x * u } }
+    // Divide and conquer scales each block by its own largest item, so it would take a block of rounding noise for data.
+    let small = negligible(d.iter().chain(&e).map(|x| x.abs()));
+    for x in d.iter_mut().chain(&mut e).filter(|x| x.abs() <= small) { *x = T::Real::zero() }
     let unscaled = |d: &[T::Real]| d.iter().map(|&x| [scale, unit].iter().flatten().fold(x, |x, &c| x / c)).collect();
     if vectors && n > SVD_SPLIT {
         // [Bᵀ; 0] = U' [Σ; 0] V'ᵀ, so B's left singular vectors are the columns of V', and its right ones the first n items of the columns of U'.
@@ -40,11 +43,8 @@ fn bidiagonal_svd<T: Tiled>(a: &[T], [m, n]: [usize; 2], vectors: bool) -> Optio
         ut = transpose(&left_reflections(&w, &left, [m, n]).q(), m, n);
         vt = reflections(&w, &right, n);
     }
-    golub_kahan(&mut d, &mut e, &mut ut, &mut vt)?;
-    for (k, x) in d.iter_mut().enumerate() { if *x < T::Real::zero() { *x = -*x; if vectors { for y in &mut vt[k * n..(k + 1) * n] { *y = -*y } } } }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| d[j].partial_cmp(&d[i]).unwrap_or(Ordering::Equal));
-    let s = unscaled(&order.iter().map(|&k| d[k]).collect::<Vec<_>>());
+    let order = golub_kahan(&mut d, &mut e, &mut ut, &mut vt)?;
+    let s = unscaled(&rows_at(&d, 1, &order));
     if !vectors { return Some((Vec::new(), s, Vec::new())); }
     let u = (0..m * n).map(|ij| ut[order[ij % n] * m + ij / n]).collect();
     let v = (0..n * n).map(|ij| vt[order[ij % n] * n + ij / n]).collect();
@@ -110,28 +110,26 @@ fn left_reflections<T: Tiled>(w: &[T], taus: &[T], [m, n]: [usize; 2]) -> Reflec
     Reflections { m, blocks: blocks_of(&taus[..n], qr_block(n), |k0, k1| transposed(w, n, k0, k1)) }
 }
 
-/// Drives the superdiagonal `e` of the real upper bidiagonal matrix with diagonal `d` to zero, leaving its singular values in `d`, some perhaps negative. Each rotation of two of its columns also rotates the same two rows of `vt`, and each rotation of two rows the same rows of `ut`, when they hold vectors. Rows of either may be longer than `n`. `None` where it doesn't converge.
-fn golub_kahan<T: Scalar>(d: &mut [T::Real], e: &mut [T::Real], ut: &mut [T], vt: &mut [T]) -> Option<()> {
+/// Drives the superdiagonal `e` of the real upper bidiagonal matrix with diagonal `d` to zero, leaving its singular values in `d`, and gives the order that sorts them to descend. Each rotation of two of its columns also rotates the same two rows of `vt`, and each rotation of two rows the same rows of `ut`, when they hold vectors. Rows of either may be longer than `n`. `None` where it doesn't converge.
+fn golub_kahan<T: Scalar>(d: &mut [T::Real], e: &mut [T::Real], ut: &mut [T], vt: &mut [T]) -> Option<Vec<usize>> {
     let n = d.len();
-    if n < 2 { return Some(()); }
     let (m, w, vectors) = (ut.len() / n, vt.len() / n, !vt.is_empty());
-    let (zero, eps) = (T::Real::zero(), T::Real::epsilon());
-    let tiny = eps * d.iter().chain(e.iter()).fold(zero, |b, &x| b.max(x.abs()));
-    let negligible = |e: T::Real, d0: T::Real, d1: T::Real| e.abs() <= eps * (d0.abs() + d1.abs()) || e.abs() <= T::Real::min_positive_value();
+    let zero = T::Real::zero();
+    let small = negligible(d.iter().chain(e.iter()).map(|x| x.abs()));
     let (mut end, mut sweeps) = (n, 0);
     while end > 1 {
-        if negligible(e[end - 2], d[end - 2], d[end - 1]) {
+        if e[end - 2].abs() <= small {
             e[end - 2] = zero;
             end -= 1;
             continue;
         }
         // The unreduced block that ends at `end` starts after the last negligible superdiagonal item before it.
         let mut start = end - 2;
-        while start > 0 && !negligible(e[start - 1], d[start - 1], d[start]) { start -= 1 }
+        while start > 0 && !(e[start - 1].abs() <= small) { start -= 1 }
         if start > 0 { e[start - 1] = zero }
         sweeps += 1;
         if sweeps > 30 * n { return None; }
-        if let Some(i) = (start..end - 1).find(|&i| d[i].abs() <= tiny) {
+        if let Some(i) = (start..end - 1).find(|&i| d[i].abs() <= small) {
             // Rotations of row i with each later row zero its superdiagonal item, leaving a singular value of 0.
             let mut f = e[i];
             (d[i], e[i]) = (zero, zero);
@@ -177,7 +175,8 @@ fn golub_kahan<T: Scalar>(d: &mut [T::Real], e: &mut [T::Real], ut: &mut [T], vt
             }
         }
     }
-    Some(())
+    for (k, x) in d.iter_mut().enumerate().filter(|(_, x)| **x < zero) { *x = -*x; for y in &mut vt[k * w..(k + 1) * w] { *y = -*y } }
+    Some(order_by(n, |k| -d[k]))
 }
 
 /// The plane rotation `(c, s)` that takes `(p, q)` to `(r, 0)`, with `c p - s q = r` and `s p + c q = 0`. `rotate` applies it to two rows.
@@ -193,27 +192,33 @@ fn plane<R: Native>(p: R, q: R) -> (R, R) {
 }
 
 /// The SVD of the (n+1)×n lower bidiagonal matrix with diagonal `d` and subdiagonal `sub`, each of n items, by divide and conquer. Its singular values replace `d`, in descending order, and `sub` is overwritten. It gives Uᵀ, (n+1)×(n+1), and Vᵀ, n×n, each holding one singular vector in each row. A matrix of at most `leaf` columns, or 2, is a leaf, which `qr_leaf` solves. `None` where the QR algorithm doesn't converge in a leaf.
-///
-/// Column k splits the matrix. Its diagonal item α and subdiagonal item β leave a (k+1)×k matrix above and to the left of them, and a (rem+1)×rem one below and to the right. In the halves' singular vectors, the matrix is an arrow matrix M: a first column z, and a diagonal of the halves' singular values. M's SVD comes from one secular equation for each singular value, as in `eigen::merge`.
 fn conquer<R: Native + Tiled<Real = R>>(d: &mut [R], sub: &mut [R], leaf: usize) -> Option<(Vec<R>, Vec<R>)> {
     let n = d.len();
-    if n <= leaf.max(2) { return qr_leaf(d, sub); }
-    let zero = R::zero();
-    let largest = d.iter().chain(sub.iter()).fold(zero, |m, x| m.max(x.abs()));
-    if largest == zero { return Some((identity(n + 1), identity(n))); }
+    let largest = d.iter().chain(sub.iter()).fold(R::zero(), |m, x| m.max(x.abs()));
+    if largest == R::zero() { return Some((identity(n + 1), identity(n))); }
     for x in d.iter_mut().chain(sub.iter_mut()) { *x = *x / largest }
+    let vectors = if n <= leaf.max(2) { qr_leaf(d, sub)? } else { halved(d, sub, leaf)? };
+    for x in d.iter_mut() { *x = *x * largest }
+    Some(vectors)
+}
+
+/// `conquer` for a scaled matrix that isn't a leaf.
+///
+/// Column k splits the matrix. Its diagonal item α and subdiagonal item β leave a (k+1)×k matrix above and to the left of them, and a (rem+1)×rem one below and to the right. In the halves' singular vectors, the matrix is an arrow matrix M: a first column z, and a diagonal of the halves' singular values. M's SVD comes from one secular equation for each singular value, as in `eigen::merge`.
+fn halved<R: Native + Tiled<Real = R>>(d: &mut [R], sub: &mut [R], leaf: usize) -> Option<(Vec<R>, Vec<R>)> {
+    let (n, zero, one) = (d.len(), R::zero(), R::one());
     let (k, rem) = (n / 2, n - n / 2 - 1);
     let (alpha, beta) = (d[k], sub[k]);
     let (u1, v1) = conquer(&mut d[..k], &mut sub[..k], leaf)?;
     let (u2, v2) = conquer(&mut d[k + 1..], &mut sub[k + 1..], leaf)?;
-    // q1 and q2, the last rows of u1 and u2, are the halves' left singular vectors with no singular value.
+    // q1 and q2 are the halves' left singular vectors with no singular value.
     let (w1, w2) = (k + 1, rem + 1);
-    let (q1, q2) = (&u1[k * w1..], &u2[rem * w2..]);
+    let ((u1, q1), (u2, q2)) = (u1.split_at(k * w1), u2.split_at(rem * w2));
     let (al, bp) = (alpha * q1[k], beta * q2[0]);
     let r0 = al.mla::<FUSED>(al, bp * bp).sqrt();
-    let (c0, s0) = if r0 == zero { (R::one(), zero) } else { (al / r0, bp / r0) };
+    let (c0, s0) = if r0 == zero { (one, zero) } else { (al / r0, bp / r0) };
     // M's diagonal: r0, then the halves' singular values. Its first column z: r0, then α times the last item of each of the upper half's left singular vectors, then β times the first item of each of the lower half's.
-    for i in (0..k).rev() { d[i + 1] = d[i] }
+    d.copy_within(..k, 1);
     d[0] = r0;
     let z = sub;
     z[0] = r0;
@@ -222,34 +227,27 @@ fn conquer<R: Native + Tiled<Real = R>>(d: &mut [R], sub: &mut [R], leaf: usize)
     let (outer, turns0, turns) = deflate(d, z, k);
     let (mut um, mut vm) = arrow(d, z, &outer);
     // Undo the deflating rotations: each turned two rows of M, so it turns the same items of M's singular vectors back.
-    let turn = |rows: &mut [R], width: usize, (a, b): (usize, usize), (c, s): (R, R)| {
-        for row in rows.chunks_exact_mut(width).take(n) { (row[b], row[a]) = (c * row[b] - s * row[a], c * row[a] + s * row[b]) }
+    let turn = |rows: &mut [R], (a, b): (usize, usize), (c, s): (R, R)| {
+        for row in rows.chunks_exact_mut(n) { (row[b], row[a]) = (c * row[b] - s * row[a], c * row[a] + s * row[b]) }
     };
-    for &(i, c, s) in turns.iter().rev() {
-        let rows = (outer[i - 1], outer[i]);
-        turn(&mut um, n + 1, rows, (c, s));
-        turn(&mut vm, n, rows, (c, s));
+    for &(i, c, s) in turns.iter().rev() { for m in [&mut um, &mut vm] { turn(m, (outer[i - 1], outer[i]), (c, s)) } }
+    for &(i, c, s) in turns0.iter().rev() { turn(&mut um, (0, i), (c, s)) }
+    // The whole matrix's singular vectors are M's, times the halves' put together, where M's item 0 stands for c0 q1 over s0 q2 in U, and for the unit vector at row k in V.
+    let joined = |out: &mut [R], ld: usize, m: &[R], (first, a): (&[R], usize), (second, b): (&[R], usize)| {
+        let m = Matrix::rows(m, n);
+        R::gemm(out, ld, m.offset(0, 1), Matrix::rows(first, a), [n, k, a], one, zero);
+        R::gemm(&mut out[w1..], ld, m.offset(0, w1), Matrix::rows(second, b), [n, rem, b], one, zero);
+    };
+    let (mut ut, mut vt) = (vec![zero; (n + 1) * (n + 1)], vec![zero; n * n]);
+    joined(&mut ut, n + 1, &um, (u1, w1), (u2, w2));
+    joined(&mut vt, n, &vm, (&v1, k), (&v2, rem));
+    for (row, m) in ut.chunks_exact_mut(n + 1).zip(um.chunks_exact(n)) {
+        axpy(&mut row[..w1], c0 * m[0], q1);
+        axpy(&mut row[w1..], s0 * m[0], q2);
     }
-    for &(i, c, s) in turns0.iter().rev() { turn(&mut um, n + 1, (0, i), (c, s)) }
-    // The whole matrix's left singular vectors are M's, times the halves' put together. U's column 0 is c0 q1 over s0 q2, its column n is -s0 q1 over c0 q2, and its other columns are the halves' vectors.
-    let mut ut = vec![zero; (n + 1) * (n + 1)];
-    let b1: Vec<R> = q1.iter().map(|&q| c0 * q).chain(u1[..k * w1].iter().copied()).collect();
-    let mut b2 = u2.clone();
-    for x in &mut b2[rem * w2..] { *x = c0 * *x }
-    let um_view = Matrix::rows(&um, n + 1);
-    R::gemm(&mut ut, n + 1, um_view, Matrix::rows(&b1, w1), [n + 1, w1, w1], R::one(), zero);
-    R::gemm(&mut ut[w1..], n + 1, um_view.offset(0, w1), Matrix::rows(&b2, w2), [n + 1, w2, w2], R::one(), zero);
-    for (row, m) in ut.chunks_exact_mut(n + 1).zip(um.chunks_exact(n + 1)) {
-        let (top, bottom) = row.split_at_mut(w1);
-        axpy(top, -s0 * m[n], q1);
-        axpy(bottom, s0 * m[0], q2);
-    }
-    // V's column 0 is the unit vector at row k, and its other columns are the halves' vectors.
-    let mut vt = vec![zero; n * n];
-    R::gemm(&mut vt, n, Matrix::rows(&vm, n).offset(0, 1), Matrix::rows(&v1, k), [n, k, k], R::one(), zero);
-    R::gemm(&mut vt[w1..], n, Matrix::rows(&vm, n).offset(0, w1), Matrix::rows(&v2, rem), [n, rem, rem], R::one(), zero);
     for (row, m) in vt.chunks_exact_mut(n).zip(vm.chunks_exact(n)) { row[k] = m[0] }
-    for x in d.iter_mut() { *x = *x * largest }
+    // U's last column is the left singular vector with no singular value.
+    for (x, q) in ut[n * (n + 1)..].iter_mut().zip(q1.iter().map(|&q| -s0 * q).chain(q2.iter().map(|&q| c0 * q))) { *x = q }
     Some((ut, vt))
 }
 
@@ -266,17 +264,11 @@ fn qr_leaf<R: Native + Tiled<Real = R>>(d: &mut [R], sub: &mut [R]) -> Option<(V
         let (row, last) = two_rows(&mut ut, w, i, n);
         rotate(row, last, c, s);
     }
-    golub_kahan::<R>(d, &mut sub[..n - 1], &mut vt, &mut ut[..n * w])?;
-    for (k, x) in d.iter_mut().enumerate() { if *x < R::zero() { *x = -*x; for y in &mut vt[k * n..(k + 1) * n] { *y = -*y } } }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| d[j].partial_cmp(&d[i]).unwrap_or(Ordering::Equal));
-    let (d0, u0, v0) = (d.to_vec(), ut.clone(), vt.clone());
-    for (k, &o) in order.iter().enumerate() {
-        d[k] = d0[o];
-        ut[k * w..(k + 1) * w].copy_from_slice(&u0[o * w..(o + 1) * w]);
-        vt[k * n..(k + 1) * n].copy_from_slice(&v0[o * n..(o + 1) * n]);
-    }
-    Some((ut, vt))
+    let mut order = golub_kahan::<R>(d, &mut sub[..n - 1], &mut vt, &mut ut[..n * w])?;
+    d.copy_from_slice(&rows_at(d, 1, &order));
+    let vt = rows_at(&vt, n, &order);
+    order.push(n);
+    Some((rows_at(&ut, w, &order), vt))
 }
 
 /// Deflates the arrow matrix with diagonal `d` and first column `z`, whose items 1 to `k` and `k + 1` onward each descend. A negligible item of z leaves its singular value and vectors unchanged. A rotation moves into `z[0]` the part of z at a negligible singular value, and into `z[i - 1]` the part of z at a singular value equal to its neighbour's. It sorts the items, and gives the permutation of M's rows that it applied, then the rotations of each kind as `(i, c, s)`.
@@ -355,84 +347,51 @@ fn deflate<R: Native>(d: &mut [R], z: &mut [R], k: usize) -> (Vec<usize>, Vec<(u
     (outer, turns0, turns)
 }
 
-/// The SVD of the deflated n×n arrow matrix M with diagonal `d` and first column `z`, where `d[0]` equals `z[0]`. Its singular values replace `d`, in descending order. It gives the rows of Uᵀ, (n+1)×(n+1), whose last row is the unit vector at item n, and of Vᵀ, n×n, with their items in the order of M's rows before `deflate` permuted them by `outer`.
+/// The SVD of the deflated n×n arrow matrix M with diagonal `d` and first column `z`, where `d[0]` equals `z[0]`. Its singular values replace `d`, in descending order. It gives the rows of Uᵀ and of Vᵀ, each n×n, with their items in the order of M's rows before `deflate` permuted them by `outer`.
 fn arrow<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], outer: &[usize]) -> (Vec<R>, Vec<R>) {
     let (n, zero, one) = (d.len(), R::zero(), R::one());
     d[0] = zero;
-    let mut actual = n;
-    while actual > 1 && d[actual - 1] == zero { actual -= 1 }
-    let perm: Vec<usize> = (0..actual).filter(|&i| z[i] != zero).collect();
-    let (zp, dp): (Vec<R>, Vec<R>) = perm.iter().map(|&i| (z[i], d[i])).unzip();
+    // `deflate` leaves `z[0]` nonzero, so item 0 is kept.
+    let kept: Vec<usize> = (0..n).filter(|&i| z[i] != zero).collect();
+    let (mut zk, dk): (Vec<R>, Vec<R>) = kept.iter().map(|&i| (z[i], d[i])).unzip();
     // Each singular value σ is a root of the secular equation 1 + Σ zᵢ²/((dᵢ - σ)(dᵢ + σ)) = 0, between consecutive dᵢ, or above the last.
-    let f = |shift: R, mu: R| zp.iter().zip(&dp).fold(one, |s, (&c, &di)| s + (c / ((di - shift) - mu)) * (c / ((di + shift) + mu)));
+    let f = |shift: R, mu: R| zk.iter().zip(&dk).fold(one, |s, (&c, &di)| s + (c / ((di - shift) - mu)) * (c / ((di + shift) + mu)));
     let four = |shift: [R; 4], mu: [R; 4]| {
         let mut s = [one; 4];
-        for (&c, &di) in zp.iter().zip(&dp) { for t in 0..4 { s[t] = s[t] + c * c / (((di - shift[t]) - mu[t]) * ((di + shift[t]) + mu[t])) } }
+        for (&c, &di) in zk.iter().zip(&dk) { for t in 0..4 { s[t] = s[t] + c * c / (((di - shift[t]) - mu[t]) * ((di + shift[t]) + mu[t])) } }
         s
     };
-    let mut last = n;
-    while last > 1 && z[last - 1] == zero { last -= 1 }
-    let norm = z.iter().fold(zero, |s, &x| x.mla::<FUSED>(x, s)).sqrt();
-    let mut roots = vec![(zero, zero, zero); n];
-    crate::parallel::split(&mut roots, 1, &|first, out| {
-        for (j, root) in out.iter_mut().enumerate() {
-            let k = first + j;
-            *root = if z[k] == zero || last == 1 { let s = if k == 0 { z[0] } else { d[k] }; (s, s, zero) } else {
-                let end = k == last - 1;
-                let right = if end { d[last - 1] + norm } else { d[(k + 1..n).find(|&l| z[l] != zero).expect("a later item of z is nonzero")] };
-                let (shift, mu) = secular::root(&f, &four, d[k], right, end);
-                (shift + mu, shift, mu)
-            };
+    let roots = if zk.len() == 1 { vec![(z[0], zero)] } else { secular::roots(f, four, &dk, dk[dk.len() - 1] + euclidean(z)) };
+    // σₛ + dₜ and σₛ - dₜ, whose product is how far root s's square lies from pole t's.
+    let parts = |t: usize, s: usize| { let (shift, mu) = roots[s]; ((shift + mu) + dk[t], mu + (shift - dk[t])) };
+    let distance = |t, s| { let (sum, difference) = parts(t, s); sum * difference };
+    secular::refine(&mut zk, distance, |t, s| {
+        let (sum, difference) = parts(t, s);
+        (sum / (dk[s] + dk[t])) * (difference / (dk[s] - dk[t]))
+    });
+    let mut values: Vec<(R, Source)> = roots.iter().zip(&zk).enumerate()
+        .map(|(t, (&(shift, mu), &z))| (shift + mu, if z == zero { Source::Deflated(kept[t]) } else { Source::Root(t) })).collect();
+    values.extend((0..n).filter(|&i| z[i] == zero).map(|i| (d[i], Source::Deflated(i))));
+    values.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+    let (mut ut, mut vt) = (vec![zero; n * n], vec![zero; n * n]);
+    let mut rows: Vec<(&mut [R], &mut [R])> = ut.chunks_exact_mut(n).zip(vt.chunks_exact_mut(n)).collect();
+    crate::parallel::split(&mut rows, 1, &|first, rows| {
+        for ((_, source), (u, v)) in values[first..].iter().zip(rows) {
+            match *source {
+                Source::Deflated(i) => (u[outer[i]], v[outer[i]]) = (one, one),
+                Source::Root(t) => {
+                    let (shift, mu) = roots[t];
+                    for ((&i, &di), &z) in kept.iter().zip(&dk).zip(&zk) {
+                        let x = z / ((di - shift) - mu) / (di + (shift + mu));
+                        (u[outer[i]], v[outer[i]]) = (x, di * x);
+                    }
+                    v[outer[0]] = -one;
+                    for row in [&mut **u, &mut **v] { let norm = euclidean(row); for x in row { *x = *x / norm } }
+                }
+            }
         }
         true
     });
-    let s: Vec<R> = roots.iter().map(|r| r.0).collect();
-    let shifts: Vec<R> = roots.iter().map(|r| r.1).collect();
-    let mus: Vec<R> = roots.iter().map(|r| r.2).collect();
-    // Gu and Eisenstat's z: the vector for which the computed singular values are exact. Its singular vectors come out orthogonal.
-    let mut zhat = vec![zero; n];
-    if let Some(&tail) = perm.last() {
-        crate::parallel::split(&mut zhat, 1, &|first, out| {
-            for (j, zk) in out.iter_mut().enumerate() {
-                let k = first + j;
-                if z[k] == zero { continue; }
-                let dk = d[k];
-                let mut product = (s[tail] + dk) * (mus[tail] + (shifts[tail] - dk));
-                for (l, &i) in perm.iter().enumerate().filter(|&(_, &i)| i != k) {
-                    if i >= k && l == 0 { product = zero; break; }
-                    let j = if i < k || l == 0 { i } else { perm[l - 1] };
-                    product = product * (((s[j] + dk) / (d[i] + dk)) * ((mus[j] + (shifts[j] - dk)) / (d[i] - dk)));
-                }
-                *zk = if z[k] > zero { product.sqrt() } else { -product.sqrt() };
-            }
-            true
-        });
-    }
-    // The roots in descending order, then the zeros past `actual`. The roots come out ascending, but for neighbours that rounding swapped.
-    let mut from: Vec<usize> = (0..actual).rev().chain(actual..n).collect();
-    for i in (1..actual).rev() { if s[from[i - 1]] < s[from[i]] { from.swap(i - 1, i) } }
-    let (mut ut, mut vt) = (vec![zero; (n + 1) * (n + 1)], vec![zero; n * n]);
-    let unit = |x: &mut [R]| {
-        let norm = x.iter().fold(zero, |s, &v| v.mla::<FUSED>(v, s)).sqrt();
-        for v in x.iter_mut() { *v = *v / norm }
-    };
-    {
-        let mut rows: Vec<(&mut [R], &mut [R])> = ut.chunks_exact_mut(n + 1).zip(vt.chunks_exact_mut(n)).collect();
-        crate::parallel::split(&mut rows, 1, &|start, pairs| {
-            for (row, (u, v)) in (start..).zip(pairs.iter_mut()) {
-                let (u, k) = (&mut u[..n], from[row]);
-                if zhat[k] == zero { (u[outer[k]], v[outer[k]]) = (one, one); continue; }
-                let (shift, mu) = (shifts[k], mus[k]);
-                for &i in &perm { u[outer[i]] = zhat[i] / ((d[i] - shift) - mu) / (d[i] + (shift + mu)) }
-                unit(u);
-                v[outer[0]] = -one;
-                for &i in &perm[1..] { v[outer[i]] = d[i] * zhat[i] / ((d[i] - shift) - mu) / (d[i] + (shift + mu)) }
-                unit(v);
-            }
-            true
-        });
-    }
-    ut[n * (n + 1) + n] = one;
-    for (x, &k) in d.iter_mut().zip(&from) { *x = s[k] }
+    for (x, &(value, _)) in d.iter_mut().zip(&values) { *x = value }
     (ut, vt)
 }

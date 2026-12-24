@@ -439,6 +439,13 @@ mod factor {
         let f = svd(&a, [n, n]);
         assert!(f.s[n - 1].wide() <= tolerance * f.s[0].wide(), "a zero column's singular value");
         assert!(orthogonality(&wide(&f.u), n, n) < tolerance * n as f64, "u with a zero column");
+        // An outer product leaves only rounding noise after its first reflection. The vectors for its zero singular values, which span its null space, stay orthonormal.
+        for [m, c] in [[21, 22], [150, 90]] {
+            let a: Vec<T> = (0..m * c).map(|k| T::narrow(((k / c / 4 + 1) * (k % c / 4 + 1)) as f64)).collect();
+            let (f, p) = (svd(&a, [m, c]), m.min(c));
+            let error = orthogonality(&wide(&f.u), m, p).max(orthogonality(&wide(&f.v), c, p));
+            assert!(error < tolerance * m as f64, "an outer product's singular vectors at {m}×{c}");
+        }
         // A bidiagonal matrix with a zero on its diagonal reaches the QR algorithm unchanged, which rotates that row's superdiagonal item away before it iterates.
         let (d, e) = ([3.0, 0.0, 2.0, 0.5, 1.0], [1.0, 1.0, 0.25, 2.0]);
         let b: Vec<T> = (0..25).map(|k| {
@@ -1181,6 +1188,14 @@ mod general {
             if j + 1 < i { 0.0 } else { (n - i.max(j)) as f64 }
         }).collect();
         check(&frank, n, &eig(&frank, n).unwrap(), bound * n as f64, "Frank's matrix");
+        // Columns graded over 14 decades, whose smallest 2×2 blocks have determinants far below the matrix's rounding errors.
+        let n = 63;
+        let graded: Vec<f64> = random::<f64>(n, n, 13).iter().enumerate().map(|(k, x)| x * 10f64.powf(-14.0 * (k % n) as f64 / n as f64)).collect();
+        check(&graded, n, &eig(&graded, n).unwrap(), bound * n as f64, "graded columns");
+        // A low-rank pattern of zeros and ones, which leaves only rounding noise after its first few reflections.
+        let n = 90;
+        let pattern: Vec<f64> = (0..n * n).map(|k| f64::from((31 * (k / n) + 17 * (k % n)) % 7 == 0)).collect();
+        check(&pattern, n, &eig(&pattern, n).expect("a low-rank matrix converges"), bound * n as f64, "a low-rank pattern");
         // A symmetric matrix's eigenvalues are real, and match eigh's.
         let n = 20;
         let lower = random::<f64>(n, n, 5);
@@ -1253,7 +1268,7 @@ mod singular {
 
     #[test]
     fn divide_and_conquer_survives_hard_bidiagonals() {
-        // Both sides of the public divide-and-conquer cutoff: zero singular values, negligible items of z, runs of equal singular values, and total deflation.
+        // Both sides of the public divide-and-conquer cutoff: zero singular values, negligible items of z, runs of equal singular values, total deflation, and a rank of half the size, whose merge has a root almost at its pole.
         for n in [40, SVD_SPLIT + 7] {
             let ramp = |f: fn(usize) -> f64| (0..n).map(f).collect::<Vec<f64>>();
             let cases = [
@@ -1262,15 +1277,18 @@ mod singular {
                 (ramp(|i| 10f64.powf(-(i as f64) / 4.0)), ramp(|i| 10f64.powf(-(i as f64) / 4.0 - 1.0))), (ramp(|i| 1.0 + 1e-15 * i as f64), ramp(|_| 1e-12)),
                 (ramp(|i| (i % 5) as f64), ramp(|i| 1.0 / (1.0 + i as f64))),
             ];
-            for (d, sub) in &cases {
-                let b = lower(d, sub);
-                let Svd { u, s, v, .. } = svd(&b, [n + 1, n]);
+            let half = product(&random::<f64>(n, n / 2, 7), &random::<f64>(n / 2, n, 9), [n, n / 2, n]);
+            for (b, m) in cases.iter().map(|(d, sub)| (lower(d, sub), n + 1)).chain([(half, n)]) {
+                let Svd { u, s, v, .. } = svd(&b, [m, n]);
                 assert!(s.iter().all(|&x| x >= 0.0) && s.windows(2).all(|w| w[0] >= w[1]), "singular values descend at {n}: {s:?}");
-                let us: Vec<f64> = (0..(n + 1) * n).map(|k| u[k] * s[k % n]).collect();
+                let us: Vec<f64> = (0..m * n).map(|k| u[k] * s[k % n]).collect();
                 let bound = 64.0 * f64::EPSILON * n as f64;
-                assert!(distance(&product(&us, &transpose(&v, n, n), [n + 1, n, n]), &b, norm(&b).max(1.0)) < bound, "U Σ Vᵀ is B at {n}");
-                assert!(orthogonality(&u, n + 1, n) < bound && orthogonality(&v, n, n) < bound, "U and V are orthogonal at {n}");
+                assert!(distance(&product(&us, &transpose(&v, n, n), [m, n, n]), &b, norm(&b).max(1.0)) < bound, "U Σ Vᵀ is B at {n}");
+                assert!(orthogonality(&u, m, n) < bound && orthogonality(&v, n, n) < bound, "U and V are orthogonal at {n}");
             }
+            // Fourth powers of the smallest columns' singular values underflow at `f32`.
+            let graded: Vec<f32> = random::<f32>(n, n, 11).iter().enumerate().map(|(k, x)| x * 10f32.powf(-14.0 * (k % n) as f32 / n as f32)).collect();
+            assert!(svd(&graded, [n, n]).s.iter().all(|s| s.is_finite()), "graded columns converge at {n}");
         }
     }
 }

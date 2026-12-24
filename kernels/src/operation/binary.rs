@@ -33,7 +33,7 @@ pub(super) fn binary_formula<K: crate::facts::Formula<N>, const N: usize>(
                         .map_or(Ok(()), |kind| Err(Error::new(kind, "ordered scan is outside the function's domain")))
                 };
                 if K::BOOLEAN && output.dtype() == DType::Boolean {
-                    return crate::reduce::boolean_scan_read::<T>(dims, seed, direction, variant.checked, input, output, &|items, dims, seed, out| {
+                    return crate::reduce::scan_read::<T, T, bool>(dims, seed, direction, variant.checked, input, output, &|items, dims, seed, out| {
                         let zero: T = false.read();
                         if dims[2] == 1 && crate::reduce::comparison_scan(items, dims[1], seed.map(|s| s[0]), step, |x| x != zero, both, out) {
                             return Ok(());
@@ -44,7 +44,7 @@ pub(super) fn binary_formula<K: crate::facts::Formula<N>, const N: usize>(
                         Ok(())
                     });
                 }
-                crate::reduce::scan_read::<T, T>(dims, seed, direction, variant.checked, input, output, &|items, dims, seed, out| {
+                crate::reduce::scan_read::<T, T, T>(dims, seed, direction, variant.checked, input, output, &|items, dims, seed, out| {
                     if K::BOOLEAN && dims[2] == 1 && crate::reduce::comparison_scan(items, dims[1], seed.map(|s| s[0]), step, |x| x, both, out) {
                         return Ok(());
                     }

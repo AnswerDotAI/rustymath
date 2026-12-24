@@ -219,7 +219,7 @@ impl Reduce {
 fn native_scan<T, R>(
     dims: [usize; 3], seed: Seed<'_>, direction: Direction, checked: bool, input: crate::agreement::Read<'_>, output: &mut crate::buffer::Buffer
 ) -> Result<(), Error> where T: crate::buffer::Cast, R: Reduction<T>, R::Total: crate::buffer::Cast {
-    scan_read::<T, R::Total>(dims, seed, direction, checked, input, output, &|items, dims, seed, out| {
+    scan_read::<T, R::Total, R::Total>(dims, seed, direction, checked, input, output, &|items, dims, seed, out| {
         let fits = scan_along::<T, R>(items, dims, seed, out);
         if checked && !fits { Err(Error::new(Kind::Overflow, "integer scan overflowed")) } else { Ok(()) }
     })
@@ -232,7 +232,7 @@ pub fn negated_scan(
     use crate::buffer::{DType, FloatWidth};
     macro_rules! negated {
         ($t:ty) => {
-            scan_read::<$t, $t>(dims, seed, Direction::Left, variant.checked, input, output, &|items, dims, seed, out| {
+            scan_read::<$t, $t, $t>(dims, seed, Direction::Left, variant.checked, input, output, &|items, dims, seed, out| {
                 super::scans::negated_cells::<$t, Sum>(items, dims, seed, out, |x| -x);
                 Ok(())
             })
@@ -269,7 +269,7 @@ fn totalled<C>(
     dims: [usize; 3], seed: Seed<'_>, direction: Direction, checked: bool, negate: bool, input: crate::agreement::Read<'_>, output: &mut crate::buffer::Buffer
 ) -> Result<(), Error> where C: crate::buffer::Cast + Tally + Term + Into<i64> + Ord + Default + std::ops::BitXor<Output = C> + std::ops::BitAnd<Output = C>
         + std::ops::BitOr<Output = C> {
-    scan_read::<C, C>(dims, seed, direction, checked, input, output, &|items, [g, n, inner], seed, out| {
+    scan_read::<C, C, C>(dims, seed, direction, checked, input, output, &|items, [g, n, inner], seed, out| {
         let from = out.len();
         if negate { super::scans::negated_cells::<C, SumAs<C>>(items, [g, n, inner], seed, out, |x| C::low(-x.into())) }
         else { scan_along::<C, SumAs<C>>(items, [g, n, inner], seed, out); }
@@ -293,20 +293,8 @@ pub fn seed_row<T: crate::buffer::Cast>(
     Ok((0..inner).map(|i| arg.nth(if one { 0 } else { i })).collect())
 }
 
-pub fn scan_read<T: Cast, S: Cast>(
-    dims: [usize; 3], seed: Seed<'_>, direction: Direction, checked: bool, input: Read<'_>, output: &mut Buffer,
-    run: &dyn Fn(&[T], [usize; 3], Option<&[S]>, &mut Vec<S>) -> Result<(), Error>) -> Result<(), Error> {
-    scan_with_carry::<T, S, S>(dims, seed, direction, checked, input, output, run)
-}
-
-/// A Boolean-result scan with its raw seed and chunk carries read at the input's numeric type.
-pub fn boolean_scan_read<T: Cast>(
-    dims: [usize; 3], seed: Seed<'_>, direction: Direction, checked: bool, input: Read<'_>, output: &mut Buffer,
-    run: &dyn Fn(&[T], [usize; 3], Option<&[T]>, &mut Vec<bool>) -> Result<(), Error>) -> Result<(), Error> where bool: Source<T> {
-    scan_with_carry::<T, T, bool>(dims, seed, direction, checked, input, output, run)
-}
-
-fn scan_with_carry<T: Cast, C: Cast, S: Cast + Source<C>>(
+/// Scans `input`, read as `T`, a chunk at a time with `run`, which starts from the seed or the last row of results before the chunk, read as `C`.
+pub fn scan_read<T: Cast, C: Cast, S: Cast + Source<C>>(
     dims: [usize; 3], seed: Seed<'_>, direction: Direction, checked: bool, input: Read<'_>, output: &mut Buffer,
     run: &dyn Fn(&[T], [usize; 3], Option<&[C]>, &mut Vec<S>) -> Result<(), Error>) -> Result<(), Error> {
     use crate::agreement::{Mapping, Missing, Read};
