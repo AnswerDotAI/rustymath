@@ -792,10 +792,46 @@ fn tested<K, F, O>(k: K, t: crate::tolerant::Tolerance, o: &O, x: O::V, y: O::V)
     side.and_then(|(c, v, left)| against(k, t, o, c, v, left)).unwrap_or_else(|| k.steps::<F, O>(o, x, y))
 }
 
+fn bitwise_range(table: u8, x: Range, y: Range) -> Range {
+    if x.is_empty() || y.is_empty() { return Range::EMPTY; }
+    let (x, y) = (x.at_width(DType::Integer(crate::buffer::Width::I64)), y.at_width(DType::Integer(crate::buffer::Width::I64)));
+    const LIMIT: f64 = ((1i64 << 53) - 1) as f64;
+    if !x.within(-LIMIT, LIMIT) || !y.within(-LIMIT, LIMIT) { return Range::ANY; }
+    let mag = |r: Range| (r.hi.max(0.0) as u64).max((-r.lo - 1.0).max(0.0) as u64);
+    let mask = |n: u64| if n == 0 { 0 } else { u64::MAX >> n.leading_zeros() };
+    if x.nonnegative() && y.nonnegative() {
+        if table & 1 != 0 { let r = bitwise_range(table ^ 15, x, y); return exact(-1.0 - r.hi, -1.0 - r.lo); }
+        let (a, b) = (x.hi as u64, y.hi as u64);
+        return match table {
+            0 => exact(0.0, 0.0), 2 => exact(0.0, b as f64), 4 => exact(0.0, a as f64), 8 => exact(0.0, a.min(b) as f64), 10 => y, 12 => x,
+            14 => exact(x.lo.max(y.lo), mask(a.max(b)) as f64), _ => exact(0.0, mask(a.max(b)) as f64)
+        };
+    }
+    let m = mask(mag(x).max(mag(y))) as f64;
+    let (mut pos, mut neg) = (false, false);
+    for sx in [0u8, 1].into_iter().filter(|&s| if s == 0 { x.hi >= 0.0 } else { x.lo < 0.0 }) {
+        for sy in [0u8, 1].into_iter().filter(|&s| if s == 0 { y.hi >= 0.0 } else { y.lo < 0.0 }) {
+            if (table >> (2 * sx + sy)) & 1 == 1 { neg = true; } else { pos = true; }
+        }
+    }
+    exact(if neg { -1.0 - m } else { 0.0 }, if pos { m } else { -1.0 })
+}
+
+fn bitwise_slice<
+    T: crate::slice::KernelItem + std::ops::BitAnd<Output = T> + std::ops::BitOr<Output = T> + std::ops::BitXor<Output = T> + std::ops::Not<Output = T>, >(
+    k: &crate::Bitwise, _: &NativeOps<{ FUSED }>, args: [Arg<'_, T>; 2], n: usize, out: &mut [std::mem::MaybeUninit<T>]) -> bool {
+    match k.0 {
+        8 => each!(args, n, out, |[x, y]| crate::slice::Total(x & y)), 14 => each!(args, n, out, |[x, y]| crate::slice::Total(x | y)),
+        6 => each!(args, n, out, |[x, y]| crate::slice::Total(x ^ y)), t => each!(args, n, out, |[x, y]| crate::slice::Total(crate::bitwise(t, x, y)))
+    }
+}
+
 /// A bitwise function's facts, which its table decides: the tables that fold (and, or, xor, xnor) for numbers, and the same tables' reductions for Booleans.
 impl Formula<1> for crate::Bitwise {
     const FAILS_NAN: bool = <Self as Formula<2>>::FAILS_NAN;
     const HAS_EXACT: bool = true;
+    fn range(&self, [y]: [Range; 1]) -> Range { bitwise_range(self.0, Range::of(Some(0.0)), y) }
+    fn truth_table(&self) -> Option<u8> { Some(self.0 & 3) }
     fn exact(&self, [y]: [&num_rational::BigRational; 1]) -> Result<Option<num_rational::BigRational>, crate::error::Error> {
         <Self as Formula<2>>::exact(self, [&num_rational::BigRational::zero(), y])
     }
@@ -806,6 +842,10 @@ impl Formula<1> for crate::Bitwise {
 }
 impl Formula<2> for crate::Bitwise {
     const FAILS_NAN: bool = false;
+    fn range(&self, [x, y]: [Range; 2]) -> Range { bitwise_range(self.0, x, y) }
+    fn same(&self, arg: Range) -> Option<Range> {
+        match self.0 { 0 | 6 => Some(exact(0.0, 0.0)), 8 | 10 | 12 | 14 => Some(arg), 9 | 15 => Some(exact(-1.0, -1.0)), _ => None }
+    }
     fn fold(&self) -> Option<crate::reduce::Reduce> {
         use crate::reduce::Reduce::*;
         match self.0 { 8 => Some(And), 14 => Some(Or), 6 => Some(Xor), 9 => Some(Xnor), _ => None }
@@ -815,17 +855,23 @@ impl Formula<2> for crate::Bitwise {
         if !x.is_integer() || !y.is_integer() { return Err(crate::error::Error::new(crate::error::Kind::Domain, "bitwise needs whole numbers")); }
         Ok(Some(num_rational::BigRational::from_integer(crate::bitwise(self.0, x.to_integer(), y.to_integer()))))
     }
-    fn truth_table(&self) -> Option<u8> { Some(self.0 as u8) }
+    fn truth_table(&self) -> Option<u8> { Some(self.0) }
     const INTEGER_FORMULA: bool = true;
     fn supports(&self, dtype: DType) -> bool { dtype.is_integral() && (dtype != DType::Integer(crate::buffer::Width::U8) || self.0 & 1 == 0) }
     fn emit<F: crate::Float, O: Ops<F> + ?Sized>(&self, o: &O, [x, y]: [O::V; 2]) -> Option<O::V> {
         use crate::recipe::Integer;
         o.integral().then(|| {
-            o.from_bits(crate::arith::bitwise_with(
-                self.0, o.to_bits(x), o.to_bits(y), o.integer(-1), |a, b| o.integer_op(Integer::And, a, b), |a, b| o.integer_op(Integer::Xor, a, b)))
+            let (a, b) = (o.to_bits(x), o.to_bits(y));
+            o.from_bits(match self.0 {
+                8 => o.integer_op(Integer::And, a, b), 14 => o.integer_op(Integer::Or, a, b), 6 => o.integer_op(Integer::Xor, a, b),
+                _ => crate::arith::bitwise_with(self.0, a, b, o.integer(-1), |a, b| o.integer_op(Integer::And, a, b), |a, b| o.integer_op(Integer::Xor, a, b))
+            })
         })
     }
     fn integer<I: crate::recipe::Overflowing>(&self, o: &crate::recipe::IntegerOps<I>, x: [I; 2]) -> Option<I> { <Self as Formula<2>>::emit(self, o, x) }
+    fn native_slices(&self) -> Option<NativeSlices<Self, 2>> {
+        Some(NativeSlices { byte: Some(bitwise_slice), short: Some(bitwise_slice), int: Some(bitwise_slice), long: Some(bitwise_slice), ..NativeSlices::NONE })
+    }
 }
 
 impl<K: Formula<2>> Formula<2> for Flipped<K> {

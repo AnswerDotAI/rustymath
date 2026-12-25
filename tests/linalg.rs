@@ -625,6 +625,13 @@ mod factor {
     fn blocked_decompositions_have_small_residuals() {
         blocked::<f64>(4.0 * f64::EPSILON);
         blocked::<f32>(4.0 * f32::EPSILON as f64);
+        // Cross `NC` in `Part::Lower` so the second column panel's row slicing (`row0 = jc`) is exercised.
+        let n = NC + 140;
+        let a = random::<f32>(n, n, 17);
+        let spd: Vec<f32> = (0..n * n).map(|k| (a[k] + a[k % n * n + k / n]) * 0.5 + if k % (n + 1) == 0 { n as f32 } else { 0.0 }).collect();
+        let (sw, l, x) = (wide(&spd), wide(&cholesky(&spd, n).expect("positive definite")), wide(&random::<f32>(n, 1, 19)));
+        let times = |m: &[f64], v: &[f64]| product(m, v, [n, n, 1]);
+        assert!(distance(&times(&l, &times(&transpose(&l, n, n), &x)), &times(&sw, &x), norm(&sw) * norm(&x)) < 4.0 * f32::EPSILON as f64 * n as f64);
     }
 
     /// Orthonormal `m`×`n` U and `n`×`n` Vᵀ, from fixed seeds, for matrices of known singular values. A test that builds several matrices of one size factors them once.
@@ -1031,24 +1038,25 @@ mod eigen {
         }
     }
 
-    /// Checks that `eigh` at `T` handles a matrix scaled by a power of two near underflow or overflow, and gives `None` for a matrix holding NaN. The scaled eigenvalues match the unscaled ones to rounding. The scaled eigenvectors, whose signs can change, pass their own residual and orthogonality checks.
+    /// Checks that `eigh` at `T` handles a matrix scaled by a power of two near underflow or overflow, and gives `None` for a matrix holding NaN, on both sides of `EIGH_CONQUER`. The scaled eigenvalues match the unscaled ones to rounding. The scaled eigenvectors, whose signs can change, pass their own residual and orthogonality checks.
     fn hard_matrices<T: RealItem>() {
-        let n = 40;
-        let lower = random::<T>(n, n, 41);
-        let a = symmetric(&lower, n, T::zero());
-        let full: Vec<f64> = (0..n * n).map(|k| lower[if k % n > k / n { k % n * n + k / n } else { k }].wide()).collect();
-        let f = eigh(&a, n).unwrap();
-        let tiny = T::min_positive_value() / T::epsilon();
-        let drift = 64.0 * n as f64 * T::epsilon().wide();
-        for s in [tiny, tiny.recip()] {
-            let g = eigh(&a.iter().map(|&v| v * s).collect::<Vec<T>>(), n).unwrap();
-            assert!(near(&wide(&g.values), &wide(&f.values.iter().map(|&v| v * s).collect::<Vec<T>>()), drift), "eigenvalues scaled by {s:?}");
-            let values = wide(&g.values).iter().map(|v| v / s.wide()).collect();
-            check(&full, n, &Eigh { values, vectors: wide(&g.vectors) }, drift, &format!("eigh scaled by {s:?}"));
+        for n in [40, EIGH_CONQUER + 16] {
+            let lower = random::<T>(n, n, 41);
+            let a = symmetric(&lower, n, T::zero());
+            let full: Vec<f64> = (0..n * n).map(|k| lower[if k % n > k / n { k % n * n + k / n } else { k }].wide()).collect();
+            let f = eigh(&a, n).unwrap();
+            let tiny = T::min_positive_value() / T::epsilon();
+            let drift = 64.0 * n as f64 * T::epsilon().wide();
+            for s in [tiny, tiny.recip()] {
+                let g = eigh(&a.iter().map(|&v| v * s).collect::<Vec<T>>(), n).unwrap();
+                assert!(near(&wide(&g.values), &wide(&f.values.iter().map(|&v| v * s).collect::<Vec<T>>()), drift), "eigenvalues scaled by {s:?} at {n}");
+                let values = wide(&g.values).iter().map(|v| v / s.wide()).collect();
+                check(&full, n, &Eigh { values, vectors: wide(&g.vectors) }, drift, &format!("eigh scaled by {s:?} at {n}"));
+            }
+            let mut nan = a.clone();
+            nan[3 * n + 1] = T::nan();
+            assert!(eigh(&nan, n).is_none(), "a matrix holding NaN at {n}");
         }
-        let mut nan = a.clone();
-        nan[3 * n + 1] = T::nan();
-        assert!(eigh(&nan, n).is_none(), "a matrix holding NaN");
     }
 }
 

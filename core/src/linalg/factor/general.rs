@@ -31,10 +31,7 @@ pub(in crate::linalg) trait Schur: Tiled {
 
 /// A real matrix's Schur form is quasi-triangular. Each 2×2 diagonal block holds a complex conjugate pair of eigenvalues.
 impl<T: Native + Tiled<Real = T>> Schur for T {
-    fn schur(h: &mut [T], ld: usize, zt: &mut [T], n: usize, wantt: bool) -> Option<Vec<Complex<T>>> {
-        let (wr, wi) = francis(h, ld, zt, n, wantt)?;
-        Some(wr.into_iter().zip(wi).map(|(re, im)| Complex::new(re, im)).collect())
-    }
+    fn schur(h: &mut [T], ld: usize, zt: &mut [T], n: usize, wantt: bool) -> Option<Vec<Complex<T>>> { francis(h, ld, zt, n, wantt) }
     fn schur_vectors(t: &[T], ld: usize, n: usize, values: &[Complex<T>]) -> Vec<T> { quasi_vectors(t, ld, n, values) }
 }
 
@@ -75,11 +72,10 @@ fn hessenberg<T: Scalar>(h: &mut [T], n: usize, ld: usize) -> (Vec<T>, Vec<T>) {
     (w, taus)
 }
 
-/// Reduces the upper Hessenberg matrix `h`, whose rows start `ld` items apart, to real Schur form by Francis double-shift QR iterations, as LAPACK's `dlahqr` does. Gives the real and imaginary parts of the eigenvalues. Where `wantt` is true, each iteration transforms the whole of `h`. Each reflection and rotation then also acts on the rows of `zt`, which hold Qᵀ on entry and Zᵀ on exit. Where `wantt` is false, `zt` is empty. Each iteration then transforms only the rows and columns it still acts on. Each converged 2×2 block takes the standard form that `standard` gives. `None` where a block takes more than `30 max(10, n)` iterations.
-fn francis<T: Native>(h: &mut [T], ld: usize, zt: &mut [T], n: usize, wantt: bool) -> Option<(Vec<T>, Vec<T>)> {
+/// Reduces the upper Hessenberg matrix `h`, whose rows start `ld` items apart, to real Schur form by Francis double-shift QR iterations, as LAPACK's `dlahqr` does, and gives the eigenvalues. Where `wantt` is true, each iteration transforms the whole of `h`. Each reflection and rotation then also acts on the rows of `zt`, which hold Qᵀ on entry and Zᵀ on exit. Where `wantt` is false, `zt` is empty. Each iteration then transforms only the rows and columns it still acts on. Each converged 2×2 block takes the standard form that `standard` gives. `None` where a block takes more than `30 max(10, n)` iterations.
+fn francis<T: Native>(h: &mut [T], ld: usize, zt: &mut [T], n: usize, wantt: bool) -> Option<Vec<Complex<T>>> {
     let (zero, one, two) = (T::zero(), T::one(), T::one() + T::one());
-    let (mut wr, mut wi) = (vec![zero; n], vec![zero; n]);
-    if n == 0 { return Some((wr, wi)); }
+    let mut w = vec![Complex::new(zero, zero); n];
     let (ulp, small) = (T::epsilon(), negligible(h.iter().map(|x| x.abs())));
     let (dat1, dat2) = (T::narrow(0.75), T::narrow(-0.4375));
     let itmax = 30 * n.max(10);
@@ -100,12 +96,11 @@ fn francis<T: Native>(h: &mut [T], ld: usize, zt: &mut [T], n: usize, wantt: boo
             if its > itmax { return None; }
             kdefl += 1;
             if !wantt { (i1, i2) = (l, i) }
-            let (h11, h12, h21, h22) = if kdefl % 20 == 0 {
-                let s = h[i * ld + i - 1].abs() + h[(i - 1) * ld + i - 2].abs();
-                (dat1 * s + h[i * ld + i], dat2 * s, s, dat1 * s + h[i * ld + i])
-            } else if kdefl % 10 == 0 {
-                let s = h[(l + 1) * ld + l].abs() + h[(l + 2) * ld + l + 1].abs();
-                (dat1 * s + h[l * ld + l], dat2 * s, s, dat1 * s + h[l * ld + l])
+            let (h11, h12, h21, h22) = if kdefl % 10 == 0 {
+                let (diag, s) = if kdefl % 20 == 0 { (h[i * ld + i], h[i * ld + i - 1].abs() + h[(i - 1) * ld + i - 2].abs()) }
+                else { (h[l * ld + l], h[(l + 1) * ld + l].abs() + h[(l + 2) * ld + l + 1].abs()) };
+                let d = dat1 * s + diag;
+                (d, dat2 * s, s, d)
             } else { (h[(i - 1) * ld + i - 1], h[(i - 1) * ld + i], h[i * ld + i - 1], h[i * ld + i]) };
             // The shifts are the eigenvalues of the 2×2 block above, or the real one nearer h22 twice.
             let s = h11.abs() + h12.abs() + h21.abs() + h22.abs();
@@ -157,12 +152,12 @@ fn francis<T: Native>(h: &mut [T], ld: usize, zt: &mut [T], n: usize, wantt: boo
                 for row in h[i1 * ld..(i.min(k + 3) + 1) * ld].chunks_exact_mut(ld) { bulge.right(row) }
             }
         }
-        if l == i { wr[i] = h[i * ld + i]; } else {
+        if l == i { w[i] = Complex::new(h[i * ld + i], zero); } else {
             // A 2×2 block in rows p and q has converged.
             let (p, q) = (i - 1, i);
             let (block, values, (cs, sn)) = standard(h[p * ld + p], h[p * ld + q], h[q * ld + p], h[q * ld + q]);
             [h[p * ld + p], h[p * ld + q], h[q * ld + p], h[q * ld + q]] = block;
-            [wr[p], wi[p], wr[q], wi[q]] = values;
+            [w[p], w[q]] = values;
             if wantt {
                 // The block's rotation acts on rows p and q to the right of it, on columns p and q above it, and on rows p and q of Zᵀ.
                 if i2 > q {
@@ -175,7 +170,7 @@ fn francis<T: Native>(h: &mut [T], ld: usize, zt: &mut [T], n: usize, wantt: boo
             }
         }
         kdefl = 0;
-        if l == 0 { return Some((wr, wi)); }
+        if l == 0 { return Some(w); }
         i = l - 1;
     }
 }
@@ -220,8 +215,8 @@ impl<T: Native> Bulge<T> {
     }
 }
 
-/// The standard form of the 2×2 block `[a b; c d]`, as LAPACK's `dlanv2` gives it, then its eigenvalues as `[re1, im1, re2, im2]`, then the rotation `(cs, sn)` that takes it there: `[a b; c d] = [cs -sn; sn cs] F [cs sn; -sn cs]`, where F is the standard form. A complex pair's form has equal diagonal items and off-diagonal items of opposite signs, and `im1 > 0`. A real pair's form is upper triangular.
-fn standard<T: Native>(mut a: T, mut b: T, mut c: T, mut d: T) -> ([T; 4], [T; 4], (T, T)) {
+/// The standard form of the 2×2 block `[a b; c d]`, as LAPACK's `dlanv2` gives it, then its two eigenvalues, then the rotation `(cs, sn)` that takes it there: `[a b; c d] = [cs -sn; sn cs] F [cs sn; -sn cs]`, where F is the standard form. A complex pair's form has equal diagonal items and off-diagonal items of opposite signs, and the first eigenvalue's imaginary part is positive. A real pair's form is upper triangular.
+fn standard<T: Native>(mut a: T, mut b: T, mut c: T, mut d: T) -> ([T; 4], [Complex<T>; 2], (T, T)) {
     let (zero, one) = (T::zero(), T::one());
     let half = one / (one + one);
     let sign = |x: T| if x.is_sign_negative() { -one } else { one };
@@ -288,7 +283,7 @@ fn standard<T: Native>(mut a: T, mut b: T, mut c: T, mut d: T) -> ([T; 4], [T; 4
         }
     }
     let im = if c == zero { zero } else { b.abs().sqrt() * c.abs().sqrt() };
-    ([a, b, c, d], [a, im, d, -im], (cs, sn))
+    ([a, b, c, d], [Complex::new(a, im), Complex::new(d, -im)], (cs, sn))
 }
 
 /// The eigenvectors of the quasi-triangular `n`×`n` Schur form `t`, whose eigenvalues are `values`, as the rows of an `n`×`n` matrix. A real eigenvalue's vector fills its own row. A complex pair's first row holds the real part of the vector for the eigenvalue with the positive imaginary part, and its second row the imaginary part. Each vector comes from back substitution in `t - λ I`, as LAPACK's `dtrevc` does it, with a divisor smaller than `ε` times `t`'s size raised to that. Complex quotients follow Smith's method, which never squares a divisor. A vector whose items grow past the square root of the largest float scales down, so that sums of its products never overflow.
@@ -373,22 +368,22 @@ fn single_shift<R: Native>(h: &mut [Complex<R>], ld: usize, zt: &mut [Complex<R>
         for r in rows { h[r * ld + j] = h[r * ld + j] * d }
         if let Some(row) = zt.get_mut(j * n..(j + 1) * n) { for x in row { *x = *x * d } }
     }
+    // Makes subdiagonal item `h[i][i - 1]` real through `rescale`. Dividing by `abs1` first keeps the modulus from underflowing.
+    fn realize_subdiag<R: Native>(h: &mut [Complex<R>], ld: usize, zt: &mut [Complex<R>], n: usize, i: usize, columns: Range<usize>, rows: Range<usize>) {
+        let s = h[i * ld + i - 1];
+        if s.im != R::zero() {
+            let sc = s.div_real(s.abs1());
+            h[i * ld + i - 1] = Complex::new(s.norm(), R::zero());
+            rescale(h, ld, zt, n, i, sc.div_real(sc.norm()), columns, rows);
+        }
+    }
     let (rzero, rone) = (R::zero(), R::one());
     let zero = Complex::new(rzero, rzero);
     let mut w = vec![zero; n];
-    if n == 0 { return Some(w); }
     let (ulp, small) = (R::epsilon(), negligible(h.iter().map(|x| x.abs1())));
     let (dat1, half) = (R::narrow(0.75), R::narrow(0.5));
     let itmax = 30 * n.max(10);
-    for i in 1..n {
-        let s = h[i * ld + i - 1];
-        if s.im != rzero {
-            // Dividing by `abs1` first keeps the modulus from underflowing.
-            let sc = s.div_real(s.abs1());
-            h[i * ld + i - 1] = Complex::new(s.norm(), rzero);
-            rescale(h, ld, zt, n, i, sc.div_real(sc.norm()), i..n, 0..(i + 2).min(n));
-        }
-    }
+    for i in 1..n { realize_subdiag(h, ld, zt, n, i, i..n, 0..(i + 2).min(n)) }
     let (mut i1, mut i2) = (0, n - 1);
     // Iterations since the last deflation. Every tenth one takes an exceptional shift.
     let mut kdefl = 0;
@@ -443,21 +438,16 @@ fn single_shift<R: Native>(h: &mut [Complex<R>], ld: usize, zt: &mut [Complex<R>
                     h[(k + 1) * ld + k - 1] = zero;
                 }
                 let (v2, t2) = (v[1], (t1 * v[1]).re);
+                let reflect2 = |a: Complex<R>, b: Complex<R>, t1, v2| {
+                    let sum = t1 * a + b * t2;
+                    (a - sum, b - sum * v2)
+                };
                 let (x, y) = two_rows(h, ld, k, k + 1);
-                for (a, b) in x[k..=i2].iter_mut().zip(&mut y[k..=i2]) {
-                    let sum = t1.conj() * *a + *b * t2;
-                    (*a, *b) = (*a - sum, *b - sum * v2);
-                }
-                for row in h[i1 * ld..((k + 2).min(i) + 1) * ld].chunks_exact_mut(ld) {
-                    let sum = t1 * row[k] + row[k + 1] * t2;
-                    (row[k], row[k + 1]) = (row[k] - sum, row[k + 1] - sum * v2.conj());
-                }
+                for (a, b) in x[k..=i2].iter_mut().zip(&mut y[k..=i2]) { (*a, *b) = reflect2(*a, *b, t1.conj(), v2) }
+                for row in h[i1 * ld..((k + 2).min(i) + 1) * ld].chunks_exact_mut(ld) { (row[k], row[k + 1]) = reflect2(row[k], row[k + 1], t1, v2.conj()); }
                 if wantt {
                     let (x, y) = two_rows(zt, n, k, k + 1);
-                    for (a, b) in x.iter_mut().zip(y.iter_mut()) {
-                        let sum = t1 * *a + *b * t2;
-                        (*a, *b) = (*a - sum, *b - sum * v2.conj());
-                    }
+                    for (a, b) in x.iter_mut().zip(y.iter_mut()) { (*a, *b) = reflect2(*a, *b, t1, v2.conj()) }
                 }
                 if k == m && m > l {
                     // A sweep that starts below row l scales the rows and columns it starts in, so that h[m][m - 1] stays real.
@@ -468,12 +458,7 @@ fn single_shift<R: Native>(h: &mut [Complex<R>], ld: usize, zt: &mut [Complex<R>
                     for j in (m..=i).filter(|&j| j != m + 1) { rescale(h, ld, zt, n, j, temp.conj(), j + 1..i2 + 1, i1..j) }
                 }
             }
-            let s = h[i * ld + i - 1];
-            if s.im != rzero {
-                let r = s.norm();
-                h[i * ld + i - 1] = Complex::new(r, rzero);
-                rescale(h, ld, zt, n, i, s.div_real(r), i + 1..i2 + 1, i1..i);
-            }
+            realize_subdiag(h, ld, zt, n, i, i + 1..i2 + 1, i1..i);
         }
         w[i] = h[i * ld + i];
         kdefl = 0;

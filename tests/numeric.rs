@@ -732,7 +732,72 @@ mod operation {
             let kernel = Kernel::resolve(Bitwise(table), Variant::checked(DType::Boolean), [DType::Boolean; 2]).unwrap();
             let mut out = Buffer::with_capacity(DType::Boolean, 4);
             crate::support::map(&kernel, [bool::view(&[false, false, true, true]), bool::view(&[false, true, false, true])], 4, &mut out).unwrap();
-            assert_eq!(bool::vec(out).unwrap(), (0..4).map(|i| table >> i & 1 != 0).collect::<Vec<_>>());
+            let bits: Vec<bool> = (0..4).map(|i| table >> i & 1 != 0).collect();
+            assert_eq!(bool::vec(out).unwrap(), bits);
+            let any = Range::of_dtype(DType::Boolean);
+            for same in [false, true] {
+                let got = kernel.range_on(&[any, any], same);
+                let active: Vec<f64> = bits.iter().enumerate().filter(|(i, _)| !same || *i == 0 || *i == 3).map(|(_, &b)| u8::from(b) as f64).collect();
+                assert_eq!(got, Range { lo: active.iter().copied().fold(1., f64::min), hi: active.iter().copied().fold(0., f64::max) });
+            }
+            let unary = Kernel::resolve(Bitwise(table), Variant::checked(DType::Boolean), [DType::Boolean]).unwrap();
+            assert!(unary.fold().is_none());
+            let (u0, u1) = (u8::from(bits[0]) as f64, u8::from(bits[1]) as f64);
+            assert_eq!(unary.range_on(&[any], false), Range { lo: u0.min(u1), hi: u0.max(u1) });
+            for (xr, yr) in [(-5i64..=-1, -4i64..=-2), (-3..=4, -2..=5), (0..=7, 0..=11)] {
+                let bound =
+                    Bitwise(table).range([Range { lo: *xr.start() as f64, hi: *xr.end() as f64 }, Range { lo: *yr.start() as f64, hi: *yr.end() as f64 }]);
+                for x in xr.clone() { for y in yr.clone() { assert!(Range::of(Some(rustymath::bitwise(table, x, y) as f64)).within(bound.lo, bound.hi)); } }
+            }
+            let r16 = Kernel::resolve(Bitwise(table), Variant::checked(small), [small; 2]).unwrap().range_on(&[Range::of_dtype(small); 2], false);
+            assert!(r16.within(i16::MIN as f64, i16::MAX as f64));
+        }
+        let (a16, b16) = ([0i16, 1, -1, 0x5555, i16::MIN], [0i16, 3, 0x0f0f, -0x5556, i16::MAX]);
+        for table in [6, 8, 14] {
+            let k = Kernel::resolve(Bitwise(table), Variant::checked(small), [small; 2]).unwrap();
+            let mut out = Buffer::with_capacity(small, a16.len());
+            crate::support::map(&k, [i16::view(&a16), i16::view(&b16)], a16.len(), &mut out).unwrap();
+            assert_eq!(i16::vec(out).unwrap(), a16.iter().zip(b16).map(|(&x, y)| rustymath::bitwise(table, x, y)).collect::<Vec<_>>());
+        }
+        assert_eq!(wrapped.range_on(&[Range { lo: 0., hi: 1000. }; 2], false), Range { lo: 0., hi: 2000. });
+        assert_eq!(wrapped.range_on(&[Range::of(Some(((1i64 << 53) - 1) as f64)), Range::of(Some(2.))], false), Range::of_dtype(wide));
+        assert_eq!(Bitwise(3).range([Range::of(Some((1i64 << 53) as f64)); 2]), Range::ANY);
+        let min_bc = Kernel::resolve(rustymath::reduce::Minimum, Variant::checked(DType::Boolean), [DType::Boolean, DType::Character]).unwrap();
+        assert_eq!(min_bc.range_on(&[Range::of(Some(1.)), Range::of(Some(65.))], false), Range::of(Some(1.)));
+        let mask = [false, true, true, false, true];
+        let vals = [0i64, i64::MIN, -7, 42, i64::MAX];
+        let mul = Kernel::resolve(rustymath::Multiply, Variant { wrapping: true, ..Variant::checked(wide) }, [DType::Boolean, wide]).unwrap();
+        let want: Vec<i64> = mask.iter().zip(vals).map(|(&m, x)| if m { x } else { 0 }).collect();
+        for swap in [false, true] {
+            let mut out = Buffer::with_capacity(wide, vals.len());
+            let args = if swap { [i64::view(&vals), bool::view(&mask)] } else { [bool::view(&mask), i64::view(&vals)] };
+            crate::support::map(&mul, args, vals.len(), &mut out).unwrap();
+            assert_eq!(i64::vec(out).unwrap(), want);
+        }
+        let five = Layout::from([5]);
+        let rev = view(&five, bool::view(&mask), &Mapping::from(vec![Steps::Stride { start: 4, len: 5, step: -1 }]));
+        assert_eq!(i64::vec(apply(&mul, [rev, ArrayView::compact(&five, i64::view(&vals))]).unwrap()).unwrap(), [0, 0, -7, 42, 0]);
+        for (op, table) in [
+            (rustymath::facts::Op::NotEqual(Tolerance::EXACT), 6u8), (rustymath::facts::Op::Equal(Tolerance::EXACT), 9),
+            (rustymath::facts::Op::Less(Tolerance::EXACT), 2),
+        ] {
+            let k = Kernel::of(op, Variant::checked(DType::Boolean), &[DType::Boolean; 2]).unwrap().unwrap();
+            let bits: Vec<bool> = (0..19).map(|i| (i * 5 + 1) % 3 == 0).collect();
+            for len in [0, 1, 19] {
+                let src = [Binding::full(bool::view(&bits[..len]))];
+                let plan = ReadPlan::input(0, len);
+                let s = [Binding::full(bool::view(&[true]))];
+                for (seeded, flip) in [(false, false), (true, false), (true, true)] {
+                    let mut out = Buffer::with_capacity(DType::Boolean, len);
+                    let seed = seeded.then_some(Read { sources: &s, plan: &scalar });
+                    k.adjacent([1, len, 1], seed, flip, Settings { tolerance: Tolerance::EXACT }, Read { sources: &src, plan: &plan }, &mut out).unwrap();
+                    let expected: Vec<bool> = (0..len).map(|i| {
+                        let prev = if i == 0 { if seeded { Some(true) } else { None } } else { Some(bits[i - 1]) };
+                        prev.map_or(bits[i], |p| if flip { rustymath::bitwise(table, bits[i], p) } else { rustymath::bitwise(table, p, bits[i]) })
+                    }).collect();
+                    assert_eq!(bool::vec(out).unwrap(), expected);
+                }
+            }
         }
     }
 
