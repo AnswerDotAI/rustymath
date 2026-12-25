@@ -37,16 +37,6 @@ pub fn strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-/// The offsets of parts of `sizes` laid end to end, each the sum of the sizes before it.
-pub fn exclusive_sums(sizes: impl IntoIterator<Item = usize>) -> Vec<usize> {
-    let mut at = 0;
-    sizes.into_iter().map(|n| {
-        let start = at;
-        at += n;
-        start
-    }).collect()
-}
-
 /// Each axis's coordinate of flat position `flat`, from the last axis to the first. `flat` must be within the shape.
 #[inline]
 pub fn coordinates(mut flat: usize, shape: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {

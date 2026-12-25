@@ -53,9 +53,24 @@ fn root_domain(n: Range, y: Range) -> Option<[Range; 2]> {
     }
 }
 
-/// Each object's range, domain, fold facts and executable formulae.
+/// The kinds of number that a formula has bodies for. A formula with a body for Booleans computes them through its integer body.
+#[derive(Clone, Copy, Debug)]
+pub struct Kinds { pub boolean: bool, pub integer: bool, pub float: bool, pub complex: bool }
+impl Kinds {
+    pub const FLOATS: Self = Self { boolean: false, integer: false, float: true, complex: false };
+    fn hold(self, dtype: DType) -> bool {
+        match dtype {
+            DType::Boolean => self.boolean, DType::Integer(_) => self.integer, DType::Float(_) => self.float, DType::Complex(_) => self.complex,
+            DType::Character => false
+        }
+    }
+}
+
+/// Each object's range, domain, fold facts and executable formulae. Facts that are the same for every value of the type are constants, so that a kernel can choose its code by them with `if const`. A run-time test of such a fact compiles the unused code for every formula.
 pub trait Formula<const N: usize>: Clone + Send + Sync + 'static {
     const BOOLEAN: bool = false;
+    /// The kinds that this formula has bodies for. Kernels build no code for any other kind.
+    const KINDS: Kinds;
     /// Whether a NaN result from arguments that aren't NaN is a Domain error, which the default `emit_valid` checks (`nan_valid`). Adapters must choose this policy explicitly and delegate `emit_valid` when preserving another formula's validation. Checked loops read the constant at compile time.
     const FAILS_NAN: bool;
     /// Whether `exact` computes this formula on rationals.
@@ -64,6 +79,8 @@ pub trait Formula<const N: usize>: Clone + Send + Sync + 'static {
     const INTEGER_FORMULA: bool = false;
     /// Whether kernels of this formula only map. Modified writes, folds, scans and walks of adjacent items build no code for it: each refuses it at compile time, as it refuses a formula of another arity. A derivative's slope (`derivative::Slope`) only maps.
     const MAP_ONLY: bool = false;
+    /// Whether a Boolean argument keeps or zeroes the other argument, as in multiplication, so that integer kernels can mask in place of computing.
+    const MASKS: bool = false;
     fn result_dtype(&self, input: DType) -> DType { if Self::BOOLEAN { DType::Boolean } else { input } }
     fn computing_dtype(&self, input: DType) -> Option<DType> { input.computes_in(crate::buffer::Width::I64, input.numpy_float(), |d| self.supports(d)) }
     fn character_rule(&self) -> Option<crate::characters::Rule> { None }
@@ -89,7 +106,8 @@ pub trait Formula<const N: usize>: Clone + Send + Sync + 'static {
     /// Refines the real result interval when both operands denote the same value.
     fn same(&self, _arg: Range) -> Option<Range> { None }
     fn reads(&self) -> Reads { Reads::Items }
-    fn supports(&self, _dtype: DType) -> bool { false }
+    /// Whether this value has a body at `dtype`. Only a formula whose bodies also depend on its value, as `Bitwise`'s do on its table, writes its own.
+    fn supports(&self, dtype: DType) -> bool { Self::KINDS.hold(dtype) }
     fn emit<F: crate::Float, O: crate::recipe::Ops<F> + ?Sized>(&self, _o: &O, _x: [O::V; N]) -> Option<O::V> { None }
     fn emit_test<F: crate::Float, O: crate::recipe::Ops<F> + ?Sized>(&self, _o: &O, _x: [O::V; N]) -> Option<O::B> { None }
     /// This comparison of `v` with the one number `c` through `o`, where that has a cheaper recipe than comparing item by item, as a held constant has. `left` says whether `v` is the left argument. `None` for other formulas.
@@ -97,7 +115,8 @@ pub trait Formula<const N: usize>: Clone + Send + Sync + 'static {
     /// This comparison's tolerance, and the bands that an item on the left and on the right of one number must lie in (`tolerant::Banding`), through which it compares many items with one number (`tolerant::against`). `None` for other formulas.
     fn bands(&self) -> Option<(crate::tolerant::Tolerance, crate::tolerant::Band, crate::tolerant::Band)> { None }
     fn emit_repair<F: crate::Float, O: crate::recipe::Ops<F> + ?Sized>(&self, _o: &O, _x: [O::V; N]) -> Option<O::B> { None }
-    fn repair_routine(&self) -> Option<Repair> { None }
+    /// The routine for the items that `emit_repair` picks.
+    const REPAIR: Option<Repair> = None;
     fn emit_valid<F: crate::Float, O: Ops<F> + ?Sized>(&self, _variant: Variant, o: &O, x: [O::V; N], result: O::V) -> Option<(crate::error::Kind, O::B)> {
         Self::FAILS_NAN.then(|| (crate::error::Kind::Domain, nan_valid(o, x, [result])))
     }
@@ -283,7 +302,7 @@ pub struct Slot(pub u32);
 pub fn formula_at<K: Formula<N>, F: crate::Float, const N: usize>(k: &K, x: [F; N]) -> F {
     let o = crate::recipe::NativeOps::<{ crate::FUSED }>::DEFAULT;
     let x = x.map(F::working);
-    let result = if k.emit_repair(&o, x) == Some(true) { k.repair_routine().expect("a repair predicate has its routine").apply(x[0]) }
+    let result = if k.emit_repair(&o, x) == Some(true) { K::REPAIR.expect("a repair predicate has its routine").apply(x[0]) }
     else { k.real(&o, x).expect("a real body that gives every result") };
     F::from_working(result)
 }
@@ -292,7 +311,7 @@ pub fn formula_at<K: Formula<N>, F: crate::Float, const N: usize>(k: &K, x: [F; 
 pub fn real_slice<K: Formula<N>, F: Native + Source<O>, O: Float, const N: usize>(
     object: &K, ops: &NativeOps<{ FUSED }>, args: [Arg<'_, F>; N], n: usize, out: &mut [std::mem::MaybeUninit<O>]) -> bool {
     let body = |x| object.real(ops, x).expect("a resolved object has a real body");
-    if let Some(repair) = object.repair_routine() {
+    if let Some(repair) = K::REPAIR {
         let needs = |x| object.emit_repair(ops, x).unwrap_or(false);
         crate::slice::two_pass(args, n, out, |x| (!needs(x)).then(|| body(x)), |x| if needs(x) { repair.apply(x[0]) } else { body(x) })
     } else { crate::slice::each(args, n, out, #[inline(always)] |x| Source::<O>::read(body(x))) }
@@ -355,7 +374,7 @@ macro_rules! objects {
         }
     };
     ($n:tt: $($object:ty {
-        $(range $args:pat => $range:expr;)? $(domain $domain_dtype:pat_param, $targs:pat => $domain:expr;)? $(identity $identity:expr;)? $(fold $fold:ident;)? $(inverse_fold $inverse_fold:ident;)? $(truth $truth:ident;)? $(table $table:expr;)?
+        $(range $args:pat => $range:expr;)? $(domain $domain_dtype:pat_param, $targs:pat => $domain:expr;)? $(identity $identity:expr;)? $(fold $fold:ident;)? $(inverse_fold $inverse_fold:ident;)? $(truth $truth:ident;)? $(table $table:expr;)? $(masks $masks:ident;)?
         $(output $output:ident;)? $(characters $rule:ident;)? $(same |$sx:pat_param| $same:expr;)? $(formula |$k:pat_param, $o:tt, $fargs:tt| $formula:expr;)? $(test |$tk:pat_param, $to:tt, $targs2:tt| $test:expr;)? $(against |$ak:pat_param| $atol:expr;)?
         $(slope |$so:tt, $sx1:tt, $sr:tt| $slope:expr;)? $(slopes |$s2o:tt, $s2x:tt, $s2y:tt, $s2r:tt| [$dx:expr, $dy:expr];)? $(shared $shared:ident;)?
         $(repair $repair:expr;)?
@@ -386,27 +405,25 @@ macro_rules! objects {
             $(fn truth(&self) -> Option<crate::reduce::Reduce> { Some(crate::reduce::Reduce::$truth) })?
             $(fn truth_table(&self) -> Option<u8> { Some($table) })?
             $(fn same(&self, $sx: Range) -> Option<Range> { Some($same) })?
-            fn supports(&self, dtype: DType) -> bool {
-                match dtype {
-                    DType::Boolean => (false $(|| objects!(@present $integer))? $(|| objects!(@present $native_integer))?) $(&& objects!(@boolean $integer))?,
-                    DType::Integer(_) => false $(|| objects!(@present $integer))? $(|| objects!(@present $oa))? $(|| objects!(@present $native_integer))?,
-                    DType::Float(_) => (false $(|| objects!(@present $formula))? $(|| objects!(@present $test))? $(|| objects!(@present $native_real))?) $(&& !objects!(@only $integer))?,
-                    DType::Complex(_) => false $(|| objects!(@present $native_complex))?,
-                    DType::Character => false,
-                }
-            }
+            const KINDS: Kinds = Kinds {
+                boolean: (false $(|| objects!(@present $integer))? $(|| objects!(@present $native_integer))?) $(&& objects!(@boolean $integer))?,
+                integer: false $(|| objects!(@present $integer))? $(|| objects!(@present $oa))? $(|| objects!(@present $native_integer))?,
+                float: (false $(|| objects!(@present $formula))? $(|| objects!(@present $test))? $(|| objects!(@present $native_real))?) $(&& !objects!(@only $integer))?,
+                complex: false $(|| objects!(@present $native_complex))?,
+            };
             $(#[inline(always)] fn emit<F: crate::Float, O: crate::recipe::Ops<F> + ?Sized>(&self, $o: &O, $fargs: [O::V; $n]) -> Option<O::V> { let $k = self; $formula })?
             $(#[inline(always)] fn emit_test<F: crate::Float, O: crate::recipe::Ops<F> + ?Sized>(&self, $to: &O, $targs2: [O::V; $n]) -> Option<O::B> { let $tk = self; $test })?
             $(#[inline(always)] fn emit_against<F: crate::Float, O: crate::recipe::Ops<F> + ?Sized>(&self, o: &O, c: F, v: O::V, left: bool) -> Option<O::B> { let $ak = self; against(*self, $atol, o, c, v, left) }
             fn bands(&self) -> Option<(crate::tolerant::Tolerance, crate::tolerant::Band, crate::tolerant::Band)> { let $ak = self; let (left, right) = <Self as crate::tolerant::Banding>::BANDS; Some(($atol, left, right)) })?
             $(fn emit_repair<F: crate::Float, O: crate::recipe::Ops<F> + ?Sized>(&self, o: &O, x: [O::V; $n]) -> Option<O::B> { Some(($repair).predicate(o, x[0])) }
-            fn repair_routine(&self) -> Option<Repair> { Some(($repair).routine()) })?
+            const REPAIR: Option<Repair> = Some(($repair).routine());)?
             objects!(@partials $n, $(slope |$so, $sx1, $sr| $slope)? $(slopes |$s2o, $s2x, $s2y, $s2r| [$dx, $dy])? $(shared $shared)?);
             $(objects!(@integers $n, $integer);)?
             // The formula on integers fails where this one operation overflows.
             $(objects!(@integers $n, formula);
             #[inline(always)] fn emit_valid<F: crate::Float, O: Ops<F> + ?Sized>(&self, v: Variant, $oo: &O, $ox: [O::V; $n], _: O::V) -> Option<(crate::error::Kind, O::B)> { arithmetic_valid(v, $oo, crate::recipe::Binary::$op, $oa, $ob) })?
             const FAILS_NAN: bool = objects!(@checks $($checks)?);
+            $(const MASKS: bool = objects!(@present $masks);)?
             $(#[inline(always)] fn emit_valid<F: crate::Float, O: Ops<F> + ?Sized>(&self, $vv: Variant, $vo: &O, $vx: [O::V; $n], $vr: O::V) -> Option<(crate::error::Kind, O::B)> { let $vk = self; $valid })?
             $(#[inline(always)] fn integer<I: crate::recipe::Overflowing>(&self, $nio: &crate::recipe::IntegerOps<I>, $nix: [I; $n]) -> Option<I> { let $nik = self; $native_integer })?
             $(#[inline(always)] fn complex<F: crate::float::Native>(&self, $nfo: &crate::recipe::NativeOps<{ crate::FUSED }>, $nfx: [num_complex::Complex<F>; $n]) -> Option<num_complex::Complex<F>> { let $nfk = self; $native_complex })?
@@ -572,7 +589,7 @@ objects!(1:
 objects!(2:
     crate::Add { range [x, y] => exact(x.lo + y.lo, x.hi + y.hi); identity [Some(0.0), Some(0.0)]; fold Sum; truth Sum; characters Shift; formula |_, o, [x, y]| Some(o.add(x, y)); slopes |o, _, _, _| [o.number(F::one()), o.number(F::one())]; overflows |o, [x, y]| (Add, x, y); native_complex |_, _, [x, y]| Some(x+y); exact |_, [x, y]| Ok(Some(x + y)); }
     crate::Subtract { range [x, y] => exact(x.lo - y.hi, x.hi - y.lo); identity [None, Some(0.0)]; inverse_fold Sum; characters Difference; formula |_, o, [x, y]| Some(o.subtract(x, y)); slopes |o, _, _, _| [o.number(F::one()), o.number(-F::one())]; overflows |o, [x, y]| (Subtract, x, y); native_complex |_, _, [x, y]| Some(x-y); exact |_, [x, y]| Ok(Some(x - y)); }
-    crate::Multiply { range [x, y] => corners(x, y, |a, b| a * b); identity [Some(1.0), Some(1.0)]; fold Product; table 8; same |x| x.square(); formula |_, o, [x, y]| Some(o.multiply(x, y)); slopes |_, x, y, _| [y, x]; overflows |o, [x, y]| (Multiply, x, y); native_complex |_, _, [x, y]| Some(x*y); exact |_, [x, y]| Ok(Some(x * y)); }
+    crate::Multiply { range [x, y] => corners(x, y, |a, b| a * b); identity [Some(1.0), Some(1.0)]; fold Product; table 8; masks integers; same |x| x.square(); formula |_, o, [x, y]| Some(o.multiply(x, y)); slopes |_, x, y, _| [y, x]; overflows |o, [x, y]| (Multiply, x, y); native_complex |_, _, [x, y]| Some(x*y); exact |_, [x, y]| Ok(Some(x * y)); }
     crate::Divide { range [x, y] => quotient(x, y); identity [None, Some(1.0)]; inverse_fold Product; formula |_, o, [x, y]| Some(o.divide(x, y)); slopes |o, _, y, r| [o.reciprocal(y), o.negate(o.divide(r, y))]; native_complex |_, _, [x, y]| Some(crate::complex::divide::<F>(x, y)); exact |_, [x, y]| crate::exact::divide(x, y, false); }
     // A nonzero divisor that every item shares divides plainly, since 0 ÷ 0 can't arise.
     crate::MathishDivide {
@@ -733,7 +750,7 @@ impl BetaincAt {
 
 impl Formula<1> for BetaincAt {
     const FAILS_NAN: bool = <Betainc as Formula<3>>::FAILS_NAN;
-    fn supports(&self, dtype: DType) -> bool { Betainc.supports(dtype) }
+    const KINDS: Kinds = <Betainc as Formula<3>>::KINDS;
     fn range(&self, [x]: [Range; 1]) -> Range { Betainc.range([Range::of(Some(self.0)), Range::of(Some(self.1)), x]) }
     fn domain(&self, dtype: DType, [x]: [Range; 1]) -> Option<[Range; 1]> {
         let [a, b] = self.parameters(dtype.numpy_float()).map(|v| Range::of(Some(v)));
@@ -836,6 +853,7 @@ impl Formula<1> for crate::Bitwise {
         <Self as Formula<2>>::exact(self, [&num_rational::BigRational::zero(), y])
     }
     const INTEGER_FORMULA: bool = true;
+    const KINDS: Kinds = <Self as Formula<2>>::KINDS;
     fn supports(&self, dtype: DType) -> bool { <Self as Formula<2>>::supports(self, dtype) }
     fn emit<F: crate::Float, O: Ops<F> + ?Sized>(&self, o: &O, [y]: [O::V; 1]) -> Option<O::V> { <Self as Formula<2>>::emit(self, o, [o.number(F::zero()), y]) }
     fn integer<I: crate::recipe::Overflowing>(&self, o: &crate::recipe::IntegerOps<I>, [y]: [I; 1]) -> Option<I> { <Self as Formula<1>>::emit(self, o, [y]) }
@@ -857,7 +875,10 @@ impl Formula<2> for crate::Bitwise {
     }
     fn truth_table(&self) -> Option<u8> { Some(self.0) }
     const INTEGER_FORMULA: bool = true;
-    fn supports(&self, dtype: DType) -> bool { dtype.is_integral() && (dtype != DType::Integer(crate::buffer::Width::U8) || self.0 & 1 == 0) }
+    const KINDS: Kinds = Kinds { boolean: true, integer: true, float: false, complex: false };
+    fn supports(&self, dtype: DType) -> bool {
+        <Self as Formula<2>>::KINDS.hold(dtype) && (dtype != DType::Integer(crate::buffer::Width::U8) || self.0 & 1 == 0)
+    }
     fn emit<F: crate::Float, O: Ops<F> + ?Sized>(&self, o: &O, [x, y]: [O::V; 2]) -> Option<O::V> {
         use crate::recipe::Integer;
         o.integral().then(|| {
@@ -893,6 +914,7 @@ impl<K: Formula<2>> Formula<2> for Flipped<K> {
     fn domain(&self, dtype: DType, [x, y]: [Range; 2]) -> Option<[Range; 2]> { self.0.domain(dtype, [y, x]).map(|[y, x]| [x, y]) }
     fn identity(&self) -> [Option<f64>; 2] { let [x, y] = self.0.identity(); [y, x] }
     const INTEGER_FORMULA: bool = K::INTEGER_FORMULA;
+    const KINDS: Kinds = K::KINDS;
     fn supports(&self, dtype: DType) -> bool { self.0.supports(dtype) }
     const BOOLEAN: bool = K::BOOLEAN;
     const FAILS_NAN: bool = K::FAILS_NAN;
@@ -919,7 +941,7 @@ impl<K: Formula<2>> Formula<2> for Flipped<K> {
 impl<K: Formula<1>> Formula<2> for crate::derivative::Slope<K> {
     const FAILS_NAN: bool = false;
     const MAP_ONLY: bool = true;
-    fn supports(&self, dtype: DType) -> bool { matches!(dtype, DType::Float(_)) }
+    const KINDS: Kinds = Kinds::FLOATS;
     fn emit<F: crate::Float, O: Ops<F> + ?Sized>(&self, o: &O, [x, r]: [O::V; 2]) -> Option<O::V> {
         Some(self.0.emit_partials(o, [x], r, [true])[0].unwrap_or_else(|| o.number(F::narrow(f64::NAN))))
     }
@@ -928,7 +950,7 @@ impl<K: Formula<1>> Formula<2> for crate::derivative::Slope<K> {
 impl<K: Formula<2>, const SIDE: usize> Formula<3> for crate::derivative::Slope<K, SIDE> {
     const FAILS_NAN: bool = false;
     const MAP_ONLY: bool = true;
-    fn supports(&self, dtype: DType) -> bool { matches!(dtype, DType::Float(_)) }
+    const KINDS: Kinds = Kinds::FLOATS;
     fn emit<F: crate::Float, O: Ops<F> + ?Sized>(&self, o: &O, [x, y, r]: [O::V; 3]) -> Option<O::V> {
         Some(self.0.emit_partials(o, [x, y], r, std::array::from_fn(|i| i == SIDE))[SIDE].unwrap_or_else(|| o.number(F::narrow(f64::NAN))))
     }

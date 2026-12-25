@@ -30,7 +30,7 @@ fn hgw<T: Copy, R: Reduction<T>, const ONE: bool>(
                     s[k + j] = row[j];
                 }
             }
-            folds[start..start + inner].copy_from_slice(row);
+            for j in 0..inner { folds[start + j] = row[j]; }
         }
         if b == 0 { continue; }
         // Row i ends the window starting i + 1 rows into the previous block.

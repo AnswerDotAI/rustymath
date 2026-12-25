@@ -50,7 +50,7 @@ pub trait RunSink {
     /// `len` items from result position `at`, read as `run`: `false` stops the read.
     fn run(&mut self, at: usize, len: usize, run: Run) -> bool;
     /// Items `range` of `map` over `input`, from result position `at`, where the reader walks them whole: `None` gives them as runs instead.
-    fn walk(&mut self, _at: usize, _input: &ReadPlan, _map: &Mapping, _missing: &ReadPlan, _range: Range<usize>) -> Option<bool> { None }
+    fn walk(&mut self, _at: usize, _input: &ReadPlan, _map: &Walked, _missing: &ReadPlan, _range: Range<usize>) -> Option<bool> { None }
 }
 
 impl<F: FnMut(usize, usize, Run) -> bool> RunSink for F { fn run(&mut self, at: usize, len: usize, run: Run) -> bool { self(at, len, run) } }
@@ -64,7 +64,7 @@ pub struct ReadPart { pub end: usize, pub plan: ReadPlan }
 pub enum ReadRoute { Input(usize), Index { base: i64, step: i64 }, Map(Arc<ReadMap>), Join(Arc<[ReadPart]>), Default, Invalid }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct ReadMap { pub input: ReadPlan, pub map: Mapping, pub missing: ReadPlan }
+pub struct ReadMap { pub input: ReadPlan, pub map: Walked<'static>, pub missing: ReadPlan }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadPlan { route: ReadRoute, items: usize }
@@ -162,7 +162,7 @@ impl ReadPlan {
     fn mapped(input: ReadPlan, map: Mapping, missing: Missing, items: usize) -> Self {
         if map.in_order(input.items, &[items]) { return input; }
         if let Some(plan) = Self::single_map(&input, &map, items) { return plan; }
-        Self { route: ReadRoute::Map(Arc::new(ReadMap { input, map, missing: Self::fallback(missing, items) })), items }
+        Self { route: ReadRoute::Map(Arc::new(ReadMap { input, map: map.into(), missing: Self::fallback(missing, items) })), items }
     }
     /// `map` over `input`'s own map, composed into one map over `input`'s input. A read of the result then walks the source once, not once for each run of `map`. `None` unless `map` stays within `input`, `input`'s misses read a fill or are invalid, and the composition is structural with no longer tables.
     fn single_map(input: &ReadPlan, map: &Mapping, items: usize) -> Option<Self> {
@@ -192,7 +192,9 @@ impl ReadPlan {
     /// This read with each default read giving `value`.
     fn defaulted(&self, value: i64) -> Self {
         match self.route() {
-            ReadRoute::Map(read) => Self::mapped(read.input.defaulted(value), read.map.clone(), Missing::Input(read.missing.defaulted(value)), self.items),
+            ReadRoute::Map(read) => {
+                Self::mapped(read.input.defaulted(value), Mapping::clone(&read.map), Missing::Input(read.missing.defaulted(value)), self.items)
+            }
             ReadRoute::Join(parts) => {
                 let parts: Vec<_> = parts.iter().map(|part| ReadPart { end: part.end, plan: part.plan.defaulted(value) }).collect();
                 Self { route: ReadRoute::Join(parts.into()), items: self.items }
@@ -229,7 +231,7 @@ impl ReadPlan {
             ReadRoute::Map(read) => {
                 let ReadMap { input, map, .. } = read.as_ref();
                 let &ReadRoute::Input(source) = input.route() else { return None };
-                (source, map, input.len())
+                (source, &**map, input.len())
             }
             ReadRoute::Join(parts) if parts.len() == 1 => return parts[0].plan.affine_into(shape, strides),
             _ => return None,
@@ -532,13 +534,13 @@ impl<'s> Read<'s> {
         })
     }
     /// The binding of the one source that `input` reads, where every position that `map` gives result items up to `end` lies within the source's whole binding.
-    fn walkable(&self, input: &ReadPlan, map: &Mapping, end: usize) -> Option<&'s Binding<'s>> {
+    fn walkable(&self, input: &ReadPlan, map: &Walked, end: usize) -> Option<&'s Binding<'s>> {
         let &ReadRoute::Input(source) = input.route() else { return None };
         let binding = self.sources.get(source)?;
         let len = binding.view.len();
-        (binding.start == 0 && len == input.len() && match *map {
+        (binding.start == 0 && len == input.len() && match **map {
             Mapping::Single => len > 0, Mapping::Linear(r) => r > 0 && end.saturating_sub(1) / r < len, Mapping::Tiled(m) => m > 0 && m <= len,
-            Mapping::Steps { base, ref steps } => Steps::furthest(base, &steps[..]).is_none_or(|furthest| furthest < len)
+            Mapping::Steps { .. } => map.furthest().is_none_or(|furthest| furthest < len)
         }).then_some(binding)
     }
     /// The whole source and the mapping of a read that maps one source with no fills, for a reader that walks the mapping itself (`linalg::Mapped`).
@@ -549,30 +551,29 @@ impl<'s> Read<'s> {
         Some((self.walkable(input, map, self.plan.len())?.view, map))
     }
     /// The one item, as an `A`, that every position of `missing`, the plan of `map`'s misses, reads: the dtype's fill, an index plan's one value, or a source's first item. Misses that no position may reach give the dtype's fill where `map` has none. `None` for any other plan, where an index value doesn't convert, and where the source holds another dtype or starts past its first item.
-    fn fill_item<A: crate::buffer::Cast>(&self, missing: &ReadPlan, map: &Mapping) -> Option<A> {
+    fn fill_item<A: crate::buffer::Cast>(&self, missing: &ReadPlan, map: &Walked) -> Option<A> {
         let source = match missing.route() {
             ReadRoute::Default => return Some(A::FILL), ReadRoute::Invalid => return (!map.fills()).then_some(A::FILL),
             &ReadRoute::Index { base, step: 0 } => return A::cast(crate::buffer::View::Integers(crate::buffer::Ints::I64(&[base])), 0).ok(),
             &ReadRoute::Input(source) if missing.len() == 1 => source,
-            ReadRoute::Map(read) if matches!(read.map, Mapping::Single) => { let &ReadRoute::Input(source) = read.input.route() else { return None }; source }
+            ReadRoute::Map(read) if matches!(*read.map, Mapping::Single) => { let &ReadRoute::Input(source) = read.input.route() else { return None }; source }
             _ => return None
         };
         A::of(self.sources.get(source).filter(|binding| binding.start == 0)?.view)?.first().copied()
     }
     /// Walks `map` over the one source that `input` reads, onto `output`, as `copied` walks a mapping, where every position that the walk reaches lies within the source's whole binding and `missing` reads one item, the walk's fill: `false` for any other read.
     fn walk_onto<T: crate::buffer::Cast>(
-        &self, input: &ReadPlan, map: &Mapping, missing: &ReadPlan, range: Range<usize>, checked: bool, output: &mut Vec<T>) -> Result<bool, Error> {
+        &self, input: &ReadPlan, map: &Walked, missing: &ReadPlan, range: Range<usize>, checked: bool, output: &mut Vec<T>) -> Result<bool, Error> {
         let Some(binding) = self.walkable(input, map, range.end) else { return Ok(false) };
-        let walked = Walked::from(map);
         if let Some(items) = T::of(binding.view) {
             let Some(fill) = self.fill_item::<T>(missing, map) else { return Ok(false) };
-            copy_walked(&walked, items, range.start, range.len(), fill, output);
+            copy_walked(map, items, range.start, range.len(), fill, output);
             return Ok(true);
         }
         with_dtype!(binding.view.dtype(), S => {
             let Some(fill) = self.fill_item::<S>(missing, map) else { return Ok(false) };
             let mut items = Vec::with_capacity(range.len());
-            copy_walked(&walked, S::of(binding.view).expect("the view has its dtype"), range.start, range.len(), fill, &mut items);
+            copy_walked(map, S::of(binding.view).expect("the view has its dtype"), range.start, range.len(), fill, &mut items);
             T::extend_cast(S::view(&items), items.len(), checked, output)?;
             Ok(true)
         })
@@ -610,7 +611,7 @@ impl<T: crate::buffer::Cast> RunSink for Onto<'_, '_, T> {
         };
         read.map_err(|e| self.error = Some(e)).is_ok()
     }
-    fn walk(&mut self, _at: usize, input: &ReadPlan, map: &Mapping, missing: &ReadPlan, range: Range<usize>) -> Option<bool> {
+    fn walk(&mut self, _at: usize, input: &ReadPlan, map: &Walked, missing: &ReadPlan, range: Range<usize>) -> Option<bool> {
         match self.read.walk_onto(input, map, missing, range, self.checked, self.output) {
             Ok(true) => Some(true), Ok(false) => None, Err(e) => { self.error = Some(e); Some(false) }
         }
@@ -708,19 +709,24 @@ impl From<Vec<Steps>> for Mapping {
 impl From<Writes<'_>> for Mapping {
     fn from(writes: Writes<'_>) -> Self {
         match writes {
-            Writes::Offsets(offsets) => Self::from(vec![Steps::table(offsets.to_vec())]),
             Writes::Walk { base, steps } => Self::Steps { base, steps: steps.to_vec().into() },
+            _ => Self::from(vec![Steps::table(writes.listed().into_owned())]),
         }
     }
 }
 
-/// A mapping prepared for reading a block at a time. It finds the walk that a copy follows (`Steps::simplify`) and the cycle that the positions read again (`Period::Cycles`) on the first read that needs each, and keeps both. A reader makes one before its loop over blocks and shares it with every thread of the loop. It derefs to its mapping.
+/// A mapping prepared for reading a block at a time. It finds the walk that a copy follows (`Steps::simplify`), the cycle that the positions read again (`Period::Cycles`), how far they reach and whether any is a fill on the first read that needs each, and keeps them: each can scan a whole table of positions, which a read of every block would otherwise repeat. A reader makes one before its loop over blocks and shares it with every thread of the loop. It derefs to its mapping.
 #[derive(Clone, Debug)]
-pub struct Walked<'a> { mapping: Cow<'a, Mapping>, walk: OnceLock<(usize, Vec<Cow<'static, Steps>>)>, cycle: OnceLock<Option<usize>> }
+pub struct Walked<'a> {
+    mapping: Cow<'a, Mapping>, walk: OnceLock<(usize, Vec<Cow<'static, Steps>>)>, cycle: OnceLock<Option<usize>>, furthest: OnceLock<Option<usize>>,
+    fills: OnceLock<bool>
+}
 
 impl<'a> Walked<'a> {
     /// `mapping`, to read a block at a time.
-    pub fn new(mapping: Cow<'a, Mapping>) -> Self { Self { mapping, walk: OnceLock::new(), cycle: OnceLock::new() } }
+    pub fn new(mapping: Cow<'a, Mapping>) -> Self {
+        Self { mapping, walk: OnceLock::new(), cycle: OnceLock::new(), furthest: OnceLock::new(), fills: OnceLock::new() }
+    }
     /// The offset that the walk adds to the mapping's base, and the entries it walks. A mapping without entries walks none.
     #[inline]
     fn walk(&self) -> (usize, &[Cow<'static, Steps>]) {
@@ -735,6 +741,12 @@ impl<'a> Walked<'a> {
     }
     /// The length of the cycle whose items the mapping's positions read again in order (`Period::Cycles`), where it has one.
     pub fn cycle(&self) -> Option<usize> { *self.cycle.get_or_init(|| match self.mapping.period() { Some(Period::Cycles(p)) => Some(p), _ => None }) }
+    /// The furthest offset that the mapping's steps reach (`Steps::furthest`), or `None` where they read nothing, as for a mapping without entries.
+    fn furthest(&self) -> Option<usize> {
+        *self.furthest.get_or_init(|| if let Mapping::Steps { base, steps } = &*self.mapping { Steps::furthest(*base, &steps[..]) } else { None })
+    }
+    /// Whether some position reads a fill (`Mapping::fills`).
+    pub fn fills(&self) -> bool { *self.fills.get_or_init(|| self.mapping.fills()) }
 
     /// A walking copy, or one cycle written out to cover runs of up to `cover` items at any phase. `None` only when the mapping has neither a tiling period nor explicit walking entries.
     pub fn gathered(&self, input: crate::buffer::View<'_>, cover: usize) -> Option<crate::buffer::Buffer> {
@@ -760,6 +772,7 @@ impl std::ops::Deref for Walked<'_> {
     fn deref(&self) -> &Mapping { &self.mapping }
 }
 impl PartialEq for Walked<'_> { fn eq(&self, other: &Self) -> bool { self.mapping == other.mapping } }
+impl Eq for Walked<'_> {}
 
 impl Mapping {
     /// Whether an axis of this mapping reads through a table of positions, as a selection by data does, rather than by strides.
@@ -951,8 +964,10 @@ impl Mapping {
                 Alignment::Leading => Steps::clipped(0, output[b], len, source),
                 // A table whose offsets step evenly, as reversed keys give, becomes the stride it is.
                 Alignment::Table(t) => {
+                    let mut entry = Vec::with_capacity(1);
                     let table = Steps::table(t.into_iter().map(|p| p.map_or(Steps::FILL, |p| p * source)).collect());
-                    table.even().unwrap_or(table)
+                    crate::structure::strided(table, &[output[b]], None, &mut entry);
+                    entry.swap_remove(0)
                 }
             };
             source *= len;

@@ -28,7 +28,7 @@ import sys
 from . import _core, linalg, polynomial, exact, integer, search, optimize, random
 from .linalg import matmul
 from .integer import encode, decode
-from .search import (Unique, unique, index, isin, argsort, lexsort, searchsorted, bins, bincount, counts, group_indices, sort, partition, argpartition,
+from .search import (Unique, unique, index, isin, argsort, lexsort, searchsorted, bins, bincount, counts, group_indices, fold_groups, sort, partition, argpartition,
     argmin, argmax, median, quantile, percentile, union1d, intersect1d, setdiff1d, find)
 from ._core import (__version__, Array, absolute, add, all, angle, any, arccos, arccosh, arcsin, arcsinh, arctan, arctan2, arctanh, array, beta, betainc,
     betaincinv, binom, binom_dk, binom_dn, cbrt, ceil, cis, cos, cosh, cumprod, cumsum, digamma, distribution, divide, equal, erf, erfc, erfcinv, erfinv, exp, expm1, factorial, floor,

@@ -1,10 +1,10 @@
 //! rustymath's searches, sorts and classifications, on arguments that `convert` reads. Ordinary functions match exactly; the Mathish namespace compares f64/complex128 tolerantly. Tolerant classification and item matching check for Ctrl-C, stopping with `KeyboardInterrupt`. Sorts and insertion searches compare exactly: signed zeros compare equal, and every NaN comes after positive infinity. Complex sorting raises. Positions come back as `i64` arrays.
 use crate::array::{core, give, give_items};
 use crate::convert::{Arg, Call, convert, one, released};
-use crate::functions::{Axis, along_axis, comparison, missing};
-use pyo3::prelude::*;
+use crate::functions::{Axis, NativeFunction, along_axis, comparison, missing, native_binary, settings};
+use pyo3::{exceptions::{PyIndexError, PyValueError}, prelude::*};
 use rustymath::array::Array as Core;
-use rustymath::buffer::{Buffer, Element, View};
+use rustymath::buffer::{Buffer, DType, Element, View, Width};
 use rustymath::error::{Error, Kind};
 use rustymath::layout::{Layout, generated_len};
 use rustymath::search::{self, Key, Numbered};
@@ -31,7 +31,9 @@ fn unique<'py>(py: Python<'py>, ar: &Bound<'py, PyAny>, mode: bool) -> PyResult<
     let view = items.view();
     let t = comparison(mode && view.dtype().mathish());
     let classes = released(py, || search::view_classes(view, t)).ok_or_else(|| missing("unique", view.dtype()))?.map_err(py_err)?;
-    let Numbered { firsts, numbers, counts } = search::numbered(&classes);
+    let numbered = search::numbered(&classes);
+    let counts = numbered.counts();
+    let Numbered { firsts, numbers } = numbered;
     let firsts: Vec<i64> = firsts.into_iter().map(|p| p as i64).collect();
     let n = firsts.len();
     let values = Core::new(Layout::from([n].as_slice()), Buffer::gathered(view, &firsts)).map_err(py_err)?;
@@ -276,6 +278,27 @@ pub fn bincount<'py>(py: Python<'py>, x: &Bound<'py, PyAny>, minlength: i64) -> 
     give(py, vector(counts)?, false)
 }
 
+/// The folds by `function`'s reduction of the items of flattened `values` in each of `n` groups, where `groups` holds each item's group. `n` defaults to one more than the greatest group.
+#[pyfunction]
+fn _fold_groups<'py>(
+    py: Python<'py>, function: NativeFunction<'_>, values: &Bound<'py, PyAny>, groups: &Bound<'py, PyAny>, n: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
+    let (name, mode) = function;
+    let (values, groups) = (one(values)?, one(groups)?);
+    let items = values.view();
+    let kernel = (native_binary(name)?.kernel)(items.dtype(), mode)?;
+    let numbers = if matches!(groups.view().dtype(), DType::Integer(_)) { groups.row_major()? } else { groups.at(DType::Integer(Width::U8))? };
+    let View::Integers(numbers) = numbers.view() else { unreachable!("group numbers read as integers") };
+    let (least, greatest) = rustymath::with_ints!(numbers, |x| if x.is_empty() { (0, -1) } else { Key::range(x) });
+    let n = generated_len(&[n.unwrap_or((greatest + 1).max(0) as usize)]).map_err(py_err)?;
+    if least < 0 || greatest >= n as i64 {
+        return Err(PyIndexError::new_err(format!("group {} is outside {n} groups", if least < 0 { least } else { greatest })));
+    }
+    let mut totals = Buffer::with_capacity(items.dtype(), 0);
+    released(py, || kernel.fold_groups(items.read(), numbers, n, settings(mode), &mut totals))
+        .ok_or_else(|| PyValueError::new_err(format!("fold_groups takes a function with a reduction, such as add or maximum, not {name}")))?.map_err(py_err)?;
+    give_items(py, [n].as_slice().into(), totals, false)
+}
+
 macro_rules! matching_functions {
     ($($(#[doc = $doc:literal])* $name:ident($($arg:ident: $ty:ty),*) -> $result:ty;)+) => {
         mod ordinary { matching_functions!(@define false; $($(#[doc = $doc])* $name($($arg: $ty),*) -> $result;)+); }
@@ -312,7 +335,7 @@ pub fn add(m: &Bound<'_, PyModule>) -> PyResult<()> {
     for f in [
         wrap_pyfunction!(argsort, m)?, wrap_pyfunction!(sort, m)?, wrap_pyfunction!(partition, m)?, wrap_pyfunction!(argpartition, m)?,
         wrap_pyfunction!(argmin, m)?, wrap_pyfunction!(argmax, m)?, wrap_pyfunction!(median, m)?, wrap_pyfunction!(quantile, m)?, wrap_pyfunction!(lexsort, m)?,
-        wrap_pyfunction!(searchsorted, m)?, wrap_pyfunction!(bincount, m)?,
+        wrap_pyfunction!(searchsorted, m)?, wrap_pyfunction!(bincount, m)?, wrap_pyfunction!(_fold_groups, m)?,
     ] { m.add_function(f)?; }
     Ok(())
 }

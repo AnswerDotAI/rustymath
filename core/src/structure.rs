@@ -291,7 +291,7 @@ fn alone(within: &Layout, selected: &Layout, axis: usize) -> Result<Option<Layou
     })
 }
 
-/// The axes that paired index arrays agree on, with the entries that read them pushed onto `steps`, one for each run of those axes: the fewest consecutive axes that hold all the axes of each array in the run. An array alone in its run reads through its own positions, as an array that pairs with nothing does. Where every array in a run steps evenly through its positions (`Steps::even`), and the run's axes have no keys, the run reads as one `Stride` for each of its axes, whose step is the sum of each array's step along that axis times the array's stride, and no table is built. Otherwise the arrays add their scaled positions into one table, where a fill in any of them makes a fill. An array that lies along the whole run adds its positions in chunks, and one that broadcasts along it adds them in the runs that a walk through its mapping reaches. The table reads as strides where its offsets are affine (`strided`).
+/// The axes that paired index arrays agree on, with the entries that read them pushed onto `steps`, one for each run of those axes: the fewest consecutive axes that hold all the axes of each array in the run. An array alone in its run reads through its own positions, as an array that pairs with nothing does. Where every array in a run steps evenly through its positions (`Steps::affine`, `Table::stride`), and the run's axes have no keys, the run reads as one `Stride` for each of its axes, whose step is the sum of each array's step along that axis times the array's stride, and no table is built. Otherwise the arrays add their scaled positions into one table, where a fill in any of them makes a fill. An array that lies along the whole run adds its positions in chunks, and one that broadcasts along it adds them in the runs that a walk through its mapping reaches. The table reads as strides where its offsets are affine (`strided`).
 fn joined(parts: &[Part], group: &[usize], broadcast: bool, steps: &mut Vec<Steps>) -> Result<Layout, Error> {
     let mut frame = parts[group[0]].axes.clone();
     let mut pairs = vec![(0..frame.shape().len()).collect::<Vec<_>>()];
@@ -321,7 +321,8 @@ fn joined(parts: &[Part], group: &[usize], broadcast: bool, steps: &mut Vec<Step
         let summed = !lens.is_empty() && run.clone().all(|a| frame.keys(a).is_none())
             && members().all(|m| {
                 let Part { steps: own, axes, stride, .. } = &parts[group[m]];
-                let Some(Steps::Stride { start, step, .. }) = own.even() else { return false };
+                let stride_of = |s: &Steps| if let Steps::Table(t) = s { t.stride()?.affine() } else { s.affine() };
+                let Some((start, step)) = stride_of(own) else { return false };
                 first += start * stride;
                 // The positions step through the array's own axes in row-major order, so each axis steps by the array's step times the axis's width.
                 let mut width = step * *stride as isize;
@@ -361,8 +362,8 @@ fn joined(parts: &[Part], group: &[usize], broadcast: bool, steps: &mut Vec<Step
     Ok(frame)
 }
 
-/// Pushes `entry`, which reads the axes of `lens`, onto `into`: as one `Stride` for each of those axes where its offsets are affine (`Table::affine`), as one `Padded` or `Rotated` entry where `lens` is one axis read past the ends of the source axis whose size and stride `axis` gives (`Table::edged`), or else as it is. A copy reads strides in place, and the transpose of a copy through strides reads back where a table would scatter.
-fn strided(entry: Steps, lens: &[usize], axis: Option<(usize, usize)>, into: &mut Vec<Steps>) {
+/// Pushes `entry`, which reads the axes of `lens`, onto `into`: as one `Stride` for each of those axes where its offsets are affine (`Table::affine`), as one `Padded` or `Rotated` entry where `lens` is one axis read past the ends of the source axis whose size and stride `axis` gives (`Table::edged`), or else as it is. A copy reads the runs of a stride, a padded axis or a rotation in place, where it gathers through a table. The transpose of a copy through strides alone reads back, and any other scatters.
+pub(crate) fn strided(entry: Steps, lens: &[usize], axis: Option<(usize, usize)>, into: &mut Vec<Steps>) {
     if let Steps::Table(table) = &entry {
         if table.affine(lens, into) { return; }
         if let ([_], Some((size, stride))) = (lens, axis) && let Some(edged) = table.edged(size, stride) { return into.push(edged); }
@@ -446,7 +447,7 @@ pub fn extended(layout: &Layout, added: &[Vec<Arc<str>>]) -> Result<Plan, Error>
     Ok(Plan { layout: Layout::from(shape).with_keys(keys)?.inherit_names(layout.names().to_vec()), steps })
 }
 
-/// A table that reads the index values in `values` as positions along an axis of length `size`, as [`positions`] reads them. Booleans and integers that all lie inside the axis read in place, each converted as it's read: the one pass that checks them writes nothing, and also finds whether they give evenly spaced positions, so that a walk can read them as one stride. Floats, read within tolerance `t`, and values with any outside the axis become the list of positions that [`positions`] gives, with the fill position for each value that names none.
+/// A table that reads the index values in `values` as positions along an axis of length `size`, as [`positions`] reads them. Booleans and integers that all lie inside the axis read in place, each converted as it's read: the one pass that checks them writes nothing, and also finds whether they give evenly spaced positions, so that a walk can read them as one stride. Floats that are all whole numbers convert to integers first, in one pass (`tolerant::wholes`), as 64-bit floats do that all equal one within tolerance `t`. Narrower floats need `positions`' comparison at 64 bits. Other floats, and values with any outside the axis, become the list of positions that [`positions`] gives, with the fill position for each value that names none.
 pub fn index_table(values: Arc<dyn IndexSource>, size: usize, t: crate::tolerant::Tolerance) -> Result<Table, Error> {
     /// `None` where some value is outside the axis. Otherwise the first position and the step where the positions are evenly spaced.
     fn check<I: IndexValue>(values: &[I], size: usize) -> Option<Option<(usize, isize)>> {
@@ -460,8 +461,17 @@ pub fn index_table(values: Arc<dyn IndexSource>, size: usize, t: crate::tolerant
             && values.windows(2).fold(true, |even, w| even & (w[1].position() - w[0].position() == step));
         Some(even.then(|| (counted_back(at(0), size), step as isize)))
     }
-    let checked = match values.view() { View::Floats(_) => None, view => crate::gather::with_index_values!(view, |x| check(x, size)) };
-    match checked { Some(even) => Ok(Table::indices(values, size, even)), None => positions(values.view(), size, t).map(Table::new) }
+    let values: Arc<dyn IndexSource> = match values.view() {
+        // A whole number past the axis fails the check below; one far past it stops the conversion.
+        View::Floats(x) => match with_floats!(x, |x| crate::tolerant::wholes(t, x, size as f64 + 1.0)) {
+            Some((whole, exact)) if exact || matches!(x, crate::buffer::Floats::F64(_)) => Arc::new(<i64 as crate::buffer::Element>::buffer(whole)),
+            _ => return positions(values.view(), size, t).map(Table::new),
+        },
+        _ => values,
+    };
+    match crate::gather::with_index_values!(values.view(), |x| check(x, size)) {
+        Some(even) => Ok(Table::indices(values, size, even)), None => positions(values.view(), size, t).map(Table::new)
+    }
 }
 
 /// Position `i` on an axis of length `size`, where a negative `i` counts back from the end. Adding `size` to a negative position without a branch keeps a loop over positions vectorised. A position outside the axis is then at least `size`.

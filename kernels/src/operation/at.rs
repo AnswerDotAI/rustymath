@@ -1,16 +1,20 @@
 use super::*;
+use crate::gather::{Same, combine, scatter};
 
 /// Writes into a root of `shape` at `ids`, replacing or combining with the current items. Invalid positions, including fills, write nothing; repeated positions combine with the earlier result.
 pub fn at(
-    combine: Option<&Kernel>, root: WriteRoot<'_>, shape: &[usize], values: crate::agreement::Read<'_>, ids: Writes<'_>, checked: bool, settings: Settings,
+    kernel: Option<&Kernel>, root: WriteRoot<'_>, shape: &[usize], values: crate::agreement::Read<'_>, ids: Writes<'_>, checked: bool, settings: Settings,
     output: &mut Buffer) -> Result<(), Error> {
     let (wanted, n) = (output.dtype(), ids.len());
     if values.plan.len() != 1 && values.plan.len() != n { return Err(Error::new(Kind::Length, "write values do not match positions")); }
-    let projection = combine.map_or(Projection::AsIs, |k| k.projection(settings));
-    match combine {
+    let projection = kernel.map_or(Projection::AsIs, |k| k.projection(settings));
+    match kernel {
         None => {
             root.initialize(wanted, checked, Projection::AsIs, output)?;
-            with_dtype!(wanted, T => at_typed::<T>(values, ids, checked, None, output))?;
+            with_dtype!(wanted, T => at_typed::<T, T>(values, ids, checked, &mut |out, offsets, items| {
+                match items { Arg::One(x) => scatter(out, offsets, &[x], Same), Arg::Many(xs) => scatter(out, offsets, xs, Same) }
+                None
+            }, items_of(output)))?;
         }
         Some(kernel) => kernel.projected(&[values], None, Seed::Identity, settings, |inputs, _| {
             kernel.write(root, shape, inputs[0], ids, checked, projection, settings, output)
@@ -19,29 +23,18 @@ pub fn at(
     finish(output, wanted, crate::domain::Variant { checked, ..crate::domain::Variant::checked(wanted) })
 }
 
-/// Writes `values` into `output` at `ids`, a chunk at a time: over the items there, or merged with them by `combine`, which gives any failure it finds. `combine` is one `dyn` call for each chunk, so this compiles once for each item type.
-pub(crate) fn at_typed<T: crate::buffer::Cast>(
-    values: crate::agreement::Read<'_>, ids: Writes<'_>, checked: bool,
-    combine: Option<&dyn Fn(&mut [T], crate::gather::Writes<'_>, Arg<'_, T>) -> Option<Kind>>, output: &mut Buffer) -> Result<(), Error> {
-    let out = T::vec_mut(output).expect("write output has its working dtype");
+/// Gives `write` the offsets of the writes at `ids` a chunk at a time, with their `values` read as `S` and `out` to write them into. It stops at a failure that `write` returns. `write` is one `dyn` call for each chunk, so the traversal compiles once for each pair of types.
+pub(super) fn at_typed<S: crate::buffer::Cast, D>(
+    values: crate::agreement::Read<'_>, ids: Writes<'_>, checked: bool, write: &mut dyn FnMut(&mut [D], &[usize], Arg<'_, S>) -> Option<Kind>, out: &mut [D]
+) -> Result<(), Error> {
     let mut scratch = Vec::new();
     let mut result = Ok(());
-    ids.runs_while(&mut |start, positions| {
+    ids.runs_while(&mut |start, offsets| {
         result = (|| {
-            for (k, positions) in positions.chunks(crate::CHUNK).enumerate() {
+            for (k, offsets) in offsets.chunks(crate::CHUNK).enumerate() {
                 let start = start + k * crate::CHUNK;
-                let source = values.part::<T>(if values.plan.len() == 1 { 0..1 } else { start..start + positions.len() }, checked, &mut scratch)?;
-                let writes = Writes::Offsets(positions);
-                match combine {
-                    None => match source {
-                        Arg::One(value) => writes.write(out, &[value], crate::gather::Same), Arg::Many(values) => writes.write(out, values, crate::gather::Same)
-                    },
-                    Some(combine) => {
-                        if let Some(kind) = combine(&mut out[..], writes, source) {
-                            return Err(Error::new(kind, "modified write is outside the function's domain"));
-                        }
-                    }
-                }
+                let source = values.part::<S>(if values.plan.len() == 1 { 0..1 } else { start..start + offsets.len() }, checked, &mut scratch)?;
+                if let Some(kind) = write(out, offsets, source) { return Err(Error::new(kind, "modified write is outside the function's domain")); }
             }
             Ok(())
         })();
@@ -50,7 +43,68 @@ pub(crate) fn at_typed<T: crate::buffer::Cast>(
     result
 }
 
+/// The items of `output`, which already has its working type.
+pub(super) fn items_of<T: crate::buffer::Cast>(output: &mut Buffer) -> &mut [T] { T::vec_mut(output).expect("write output has its working dtype") }
+
+/// Whether at least a third of the first of `offsets` repeat one of the two before them.
+fn repeats(offsets: &[usize]) -> bool {
+    let first = &offsets[..offsets.len().min(64)];
+    first.windows(3).filter(|w| w[2] == w[1] || w[2] == w[0]).count() * 3 >= first.len()
+}
+
+/// Combines `values` into `output`'s totals at `ids` by `fold`. Each step into a repeated target waits on the last through memory. So runs of writes that often repeat a target (`repeats`) combine into four partial results for each target, which cuts that wait to about a third, and merge at the end. That needs partial results that fit a 32 KB L1 cache, and at least 8 writes for each total to repay the merge. A checked fold of integers fails where any partial result overflows, even if its total fits. Folds that wrap never fail.
+fn reduced(
+    fold: crate::reduce::Reduce, variant: crate::domain::Variant, values: crate::agreement::Read<'_>, ids: Writes<'_>, checked: bool, output: &mut Buffer
+) -> Result<(), Error> {
+    use crate::reduce::Reduction;
+    const COLUMNS: usize = 4;
+    // Values that total as wider floats convert a chunk at a time, which vectorizes. Narrow integers and Booleans widen in the loop at no cost.
+    let variant = match fold.total_dtype(variant) { Some(dtype @ DType::Float(_)) => crate::domain::Variant { dtype, ..variant }, _ => variant };
+    native_reduction!(fold, variant.dtype, variant.fails_on_overflow(), |R, T| Some({
+        type S = <R as Reduction<T>>::Total;
+        let result = |(value, ok): (S, bool)| (value, (!ok && variant.fails_on_overflow()).then_some(Kind::Overflow));
+        let step = |total, item| result(<R as Reduction<T>>::checked(total, item));
+        let (out, mut parts) = (items_of::<S>(output), Vec::new());
+        let splits = size_of_val(out) * COLUMNS <= 1 << 15 && ids.len() >= out.len() * 8;
+        at_typed::<T, S>(
+            values, ids, checked, &mut |out, offsets, items| {
+                if splits && repeats(offsets) {
+                    if parts.is_empty() {
+                        parts.resize(out.len(), [<R as Reduction<T>>::identity(); COLUMNS]);
+                    }
+                    combine(&mut parts, offsets, items, step)
+                } else {
+                    combine(out.as_chunks_mut::<1>().0, offsets, items, step)
+                }
+            }, out,
+        )?;
+        for (total, parts) in out.iter_mut().zip(parts) {
+            for part in parts {
+                let (value, failed) = result(<R as Reduction<T>>::merge(*total, part));
+                if let Some(kind) = failed {
+                    return Err(Error::new(kind, "modified write is outside the function's domain"));
+                }
+                *total = value;
+            }
+        }
+        Ok(())
+    })).unwrap_or_else(|| Err(Error::new(Kind::Domain, "reduction does not support this dtype")))
+}
+
 impl Kernel {
+    /// The fold by this kernel's reduction of the `values` in each of `count` groups, where `groups` holds each value's group, which the caller has checked lies from 0 to `count - 1`: a scatter into the reduction's folds of no items, which an empty group keeps. `output` takes the type of the kernel's folds (`Kernel::fold_dtype`). `None` for a kernel with no reduction.
+    pub fn fold_groups(
+        &self, values: crate::agreement::Read<'_>, groups: crate::buffer::Ints<'_>, count: usize, settings: Settings, output: &mut Buffer
+    ) -> Option<Result<(), Error>> {
+        let (fold, variant) = (self.fold()?, self.fold_variant(&Seed::Identity));
+        if values.plan.len() != groups.len() { return Some(Err(Error::new(Kind::Length, "each value needs a group"))); }
+        *output = fold.units(variant, count)?;
+        let dtype = self.fold_dtype(self.variant.dtype, groups.len(), None);
+        let ids = Writes::Indices { values: View::Integers(groups), size: count };
+        Some(
+            self.projected(&[values], None, Seed::Identity, settings, |values, _| reduced(fold, variant, values[0], ids, variant.checked, output))
+                .and_then(|()| self.folded(output, dtype)))
+    }
     /// `values` written into `root`'s items at `ids`, combined by this kernel: by its fold's reduction where that runs at the variant's type or the type the formula computes in (`with_binary_body!`), and otherwise item by item (`Route::At`).
     fn write(
         &self, root: WriteRoot<'_>, shape: &[usize], values: crate::agreement::Read<'_>, ids: Writes<'_>, checked: bool, projection: Projection,
@@ -71,21 +125,10 @@ impl Kernel {
             let working = match variant.dtype {
                 DType::Boolean => DType::Integer(Width::U8), DType::Float(FloatWidth::F16) => DType::Float(FloatWidth::F32), dtype => dtype
             };
-            native_reduction!(fold, variant.dtype, variant.fails_on_overflow(), |R, T| {
-                type S = <R as crate::reduce::Reduction<T>>::Total;
-                if S::DTYPE == variant.dtype || S::DTYPE == working {
-                    root.initialize(S::DTYPE, checked, projection, output)?;
-                    return at_typed::<S>(
-                        values, ids, checked, Some(&|out, writes, items| {
-                            writes.combine(out, items, |x, y| {
-                                let (value, ok) = <R as crate::reduce::Reduction<T>>::chain(x, y);
-                                (value, (!ok && variant.fails_on_overflow()).then_some(Kind::Overflow))
-                            })
-                        }), output,
-                    );
-                }
-                None::<()>
-            });
+            if let Some(total) = fold.total_dtype(variant) && (total == variant.dtype || total == working) {
+                root.initialize(total, checked, projection, output)?;
+                return reduced(fold, variant, values, ids, checked, output);
+            }
         }
         self.definition.binary(variant, settings, Route::At { root, values, ids, checked, projection }, output)
     }

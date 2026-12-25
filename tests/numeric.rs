@@ -399,6 +399,7 @@ mod integer {
         assert!(power.integers(&[3, 40]).is_err());
         assert_eq!(Kernel::new(Binom, Variant::checked(i64::DTYPE)).integers(&[5, 2]).unwrap(), 10);
         assert_eq!(Kernel::new(Lcm(t), Variant::checked(i64::DTYPE)).integers(&[-4, 6]).unwrap(), -12);
+        assert!(std::panic::catch_unwind(|| Kernel::new(rustymath::Sin, Variant::checked(i64::DTYPE))).is_err());
     }
 
     #[test]
