@@ -350,11 +350,7 @@ impl Kernel {
         self.variant.checked && (self.result == DType::Character || self.wholes || self.definition.may_raise(self.variant, &self.points(narrowed)))
     }
     /// The result bound on arguments within `narrowed`. `same` says both arguments denote one value, enabling the formula's same-input fact.
-    pub fn range_on(&self, narrowed: &[Range], same: bool) -> Range {
-        let points = self.points(narrowed);
-        if same && let [x, y] = points.as_slice() && let Some(range) = self.definition.same(x.meet(*y)) { return self.bound(range); }
-        self.range(&points)
-    }
+    pub fn range_on(&self, narrowed: &[Range], same: bool) -> Range { self.range_with(&self.points(narrowed), same) }
     /// Each argument's range: its type's values within its range in `narrowed`.
     fn points(&self, narrowed: &[Range]) -> Vec<Range> { self.definition.inputs().iter().zip(narrowed).map(|(&range, &n)| range.meet(n)).collect() }
     pub fn partials(
@@ -366,18 +362,22 @@ impl Kernel {
         }
         self.definition.partials(ops, x, result, needed, output)
     }
-    pub fn range(&self, x: &[crate::domain::Range]) -> crate::domain::Range {
-        self.bound(self.kind_result(x, |value| Range::of(Some(u8::from(value) as f64))).unwrap_or_else(|| self.definition.range(x)))
+    pub fn range(&self, x: &[crate::domain::Range]) -> crate::domain::Range { self.range_with(x, false) }
+    fn range_with(&self, x: &[Range], same: bool) -> Range {
+        if let Some(range) = self.kind_result(x, |value| Range::of(Some(u8::from(value) as f64))) { return self.bound(range); }
+        if self.variant.dtype == DType::Boolean && self.result == DType::Boolean && self.policy.is_none() && !self.wholes
+            && let Some(table) = self.truth_table() { return truth_range(table, &self.points(x), same); }
+        if same && let [a, b] = x && let Some(range) = self.definition.same(a.meet(*b)) { return self.bound(range); }
+        self.bound(self.definition.range(x))
     }
     /// A mathematical result interval as this kernel stores it: rounded to its width and widened for wrapping integers.
     fn bound(&self, range: Range) -> Range {
         if matches!(self.variant.dtype, DType::Complex(_)) { return Range::ANY; }
         let range = range.at_width(self.result);
         let bounds = Range::of_dtype(self.result);
-        // f64 endpoints cannot prove i64 wrapping bounds. Narrower integers are exact here until their result exceeds their type.
-        if self.variant.dtype.is_integral() && !self.variant.fails_on_overflow() && self.result.is_integral()
-            && (self.result == DType::Integer(Width::I64) || !range.within(bounds.lo, bounds.hi))
-        { bounds }
+        // f64 integers are exact up to ±(2^53 - 1), far inside i64 bounds; narrower integers are exact up to their type bounds.
+        let (lo, hi) = if self.result == DType::Integer(Width::I64) { let m = ((1i64 << 53) - 1) as f64; (-m, m) } else { (bounds.lo, bounds.hi) };
+        if self.variant.dtype.is_integral() && !self.variant.fails_on_overflow() && self.result.is_integral() && !range.within(lo, hi) { bounds }
         // Checked arithmetic can rerun wider; only a Boolean result is bounded independently of that attempt.
         else if self.result == DType::Boolean { range.meet(bounds) }
         else { range }
@@ -845,6 +845,20 @@ fn scalar_result<T>((value, error): (T, Option<Kind>)) -> Result<T, Error> {
 /// The reduction by which a fold by `object` at `variant` combines its items: for Booleans the formula's `truth`, which counts for `+` and otherwise names the reduction of its truth table, before its `fold` for numbers.
 fn reduction<K: crate::facts::Formula<N>, const N: usize>(object: &K, variant: crate::domain::Variant) -> Option<crate::reduce::Reduce> {
     if variant.dtype == DType::Boolean { object.truth().or_else(|| object.fold()) } else { object.fold() }
+}
+
+/// Exact Boolean result range of a truth table on 1 or 2 Boolean input ranges (`same` pairs each bit with itself).
+fn truth_range(table: u8, points: &[Range], same: bool) -> Range {
+    let bits = |r: Range| (0..=1u8).filter(move |&b| Range::of(Some(b as f64)).within(r.lo, r.hi));
+    let mut out = Range::EMPTY;
+    match *points {
+        [x] => { for b in bits(x) { out = out.join(Range::of(Some(((table >> b) & 1) as f64))); } }
+        [x, y] => {
+            for a in bits(x) { for b in bits(y) { if !same || a == b { out = out.join(Range::of(Some(((table >> (2 * a + b)) & 1) as f64))); } } }
+        }
+        _ => return Range::of_dtype(DType::Boolean),
+    }
+    out
 }
 
 /// `output`, a kernel's results at `variant`, as `dtype`, which a caller can ask for narrower than the kernel's result type. An integer that doesn't fit fails where `variant.fails_on_overflow()`, and wraps otherwise.

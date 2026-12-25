@@ -12,6 +12,9 @@ pub(super) enum Route<'a> {
 pub(super) fn binary_formula<K: crate::facts::Formula<N>, const N: usize>(
     object: &K, variant: crate::domain::Variant, settings: Settings, route: Route<'_>, output: &mut Buffer) -> Result<(), Error> {
     if const { N != 2 || K::MAP_ONLY } { return Err(Error::new(Kind::Length, "an ordered walk needs a binary function")); }
+    if variant.dtype == DType::Boolean && let Route::Adjacent { dims, seed, flip, input } = route && let Some(table) = object.truth_table() {
+        return adjacent_bool(dims, seed, variant.checked, flip, input, output, table);
+    }
     with_binary_body!(object, variant, settings, |T, apply, compare| {
         // `step(total, item)` for every route, swapped for a right walk, so that the routes share one `paired`.
         let step = |right: bool| {
@@ -61,4 +64,24 @@ pub(super) fn binary_formula<K: crate::facts::Formula<N>, const N: usize>(
             }
         }
     })
+}
+
+fn adjacent_bool(
+    dims: [usize; 3], seed: Option<crate::agreement::Read<'_>>, checked: bool, flip: bool, input: crate::agreement::Read<'_>, output: &mut Buffer, table: u8
+) -> Result<(), Error> {
+    macro_rules! run {
+        ($f:expr) => {{
+            let block = |a: &[bool], b: &[bool], out: &mut [std::mem::MaybeUninit<bool>]| {
+                for ((slot, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                    slot.write(($f)(x, y));
+                }
+                Ok(())
+            };
+            // SAFETY: `block` writes every slot in `out` (guaranteed equal length to `a` and `b` by `adjacent_read`).
+            unsafe { crate::reduce::adjacent_read::<bool>(dims, seed, checked, flip, input, output, &block) }
+        }};
+    }
+    match table {
+        6 => run!(|x, y| x ^ y), 8 => run!(|x, y| x & y), 9 => run!(|x, y| x == y), 14 => run!(|x, y| x | y), _ => run!(|x, y| crate::bitwise(table, x, y))
+    }
 }

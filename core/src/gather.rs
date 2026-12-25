@@ -149,10 +149,6 @@ impl Cell {
     fn starts(&self) -> &[usize] { &self.starts[..self.runs] }
     #[inline]
     fn width(&self) -> usize { self.runs * self.len }
-    /// The offset of each of the cell's items, in order.
-    fn offsets(&self) -> impl Iterator<Item = usize> + '_ {
-        self.starts().iter().flat_map(move |&s| (0..self.len).map(move |i| s + if self.rev { self.len - 1 - i } else { i }))
-    }
     /// One past the highest offset that the cell reaches from its start.
     #[inline]
     fn reach(&self) -> usize { self.starts().iter().max().expect("a short cell holds a run") + self.len }
@@ -294,6 +290,32 @@ fn windows_into<const L: usize, U: Unit>(out: &mut [U], items: &[U], o: usize, s
     }
 }
 
+/// Writes into `out` at each offset along `axis` from `base`, where [`cells_at`] reads them: cell `r` writes from the units of `items` at `k + r × width` on, or from its only unit when it holds one. Each run moves in blocks of `L` units (`Cell::each_way`). A missing offset writes nothing.
+#[inline]
+fn cells_at_into<const L: usize, U: Unit>(out: &mut [U], items: &[U], base: usize, axis: &Steps, cell: &Cell, k: usize) {
+    let (width, to, reach) = (cell.width(), out.as_mut_ptr(), cell.reach());
+    let check = |o: usize| assert!(base + o + reach <= out.len(), "cell stays in range");
+    match items {
+        [x] => axis.for_each(|_, o| {
+            if let Some(o) = o {
+                check(o);
+                // SAFETY: `check` found every run within `out`.
+                cell.each_way::<L>(base + o, 0, 1, |_, at, _| unsafe { to.add(at).cast::<[U; L]>().write([*x; L]) });
+            }
+        }),
+        _ => {
+            let from = items[k..][..axis.len() * width].as_ptr();
+            axis.for_each(|r, o| {
+                if let Some(o) = o {
+                    check(o);
+                    // SAFETY: `check` found every run within `out`, and `items` holds `axis.len()` cells of `width` units.
+                    unsafe { cell.each_move::<L, U>(base + o, 0, 1, |item, at| (from.add(r * width + item), to.add(at))) }
+                }
+            });
+        }
+    }
+}
+
 /// Replaces the item of `out` at each offset with the matching one of `items`, converted by `conv`, or with the only one when `items` holds one. A later offset wins. An out-of-range offset, including [`Steps::FILL`], writes nothing.
 #[inline]
 pub fn scatter<S: Copy, D>(out: &mut [D], offsets: &[usize], items: &[S], conv: impl Convert<S, D>) {
@@ -338,9 +360,10 @@ fn nth<T: Copy>(items: &[T], k: usize) -> T { if let [x] = items { *x } else { i
 
 /// [`scatter_into`] for a box whose first axis, `axis`, comes apart from the others, `rest`, as [`walk_axis`] takes one.
 fn scatter_axis<T: Item>(out: &mut [T], items: &[T], base: usize, axis: &Steps, rest: &[Cow<Steps>], k: usize) {
+    if axis.len() == 0 { return; }
     if let [inner] = rest {
-        // A transposed matrix writes in tiles, as `transposed` reads one.
-        if items.len() > 1 && let Some((start, m, n, stride)) = Steps::transposing(axis, inner) {
+        // A transposed matrix writes in tiles, as `transposed` reads one, when rows are disjoint (`m <= stride`) so tiled writes can't reorder overlapping destinations.
+        if items.len() > 1 && let Some((start, m, n, stride)) = Steps::transposing(axis, inner) && m <= stride {
             return crate::linalg::transpose_into(&items[k..], n, &mut out[base + start..], stride, [m, n], |x| x);
         }
         match (axis, &**inner) {
@@ -357,25 +380,20 @@ fn scatter_axis<T: Item>(out: &mut [T], items: &[T], base: usize, axis: &Steps, 
             _ => {}
         }
     }
-    // Each position along `axis` starts a cell of the same few items, where `rest` reaches from it, which `walk_into` reads in the same way (`short_cells`). Along a stride, `windows_into` moves each run of a cell's adjacent items as one block, so the loop over cells makes no call.
+    // Each position along `axis` starts a cell of the same few items, where `rest` reaches from it, which `walk_into` reads in the same way (`short_cells`). Along a stride, `windows_into` moves each run of a cell's adjacent items as one block, and along other axes `cells_at_into` does.
     if let Some(cell) = short_cells(rest, false) {
         if let Steps::Stride { start: a, len: m, step } = *axis {
             // SAFETY: `windows_into` writes only units read from `items`, which hold items of `out`'s type.
             return runs!(cell.len, L => windows_into::<L, T::Unit>(unsafe { written_as(out) }, units(items), base + a, step, m, &cell, k));
         }
-        let width = cell.width();
-        return match items {
-            [x] => axis.for_each(|_, o| { if let Some(o) = o { for c in cell.offsets() { out[base + o + c] = *x } } }),
-            _ => axis.for_each(|r, o| {
-                if let Some(o) = o { for (&x, c) in items[k + r * width..][..width].iter().zip(cell.offsets()) { out[base + o + c] = x } }
-            }),
-        };
+        // SAFETY: `cells_at_into` writes only units read from `items`, which hold items of `out`'s type.
+        return runs!(cell.len, L => cells_at_into::<L, T::Unit>(unsafe { written_as(out) }, units(items), base, axis, &cell, k));
     }
     if !rest.is_empty() {
         let width = Steps::count(rest);
+        if width == 0 { return; }
         return axis.for_each(|r, o| { if let Some(o) = o { scatter_into(out, items, base + o, rest, k + r * width) } });
     }
-    if axis.len() == 0 { return; }
     match *axis {
         Steps::Table(ref t) => {
             if !t.put_into(out, base, items, k) {
@@ -390,10 +408,9 @@ fn scatter_axis<T: Item>(out: &mut [T], items: &[T], base: usize, axis: &Steps, 
             match items { [x] => out.fill(*x), _ => { for (o, &x) in out.iter_mut().rev().zip(&items[k..][..len]) { *o = x } } }
         }
         Steps::Stride { start, len, step } => {
-            let out = &mut out[base..];
-            checked_run(start, len, step, out.len());
-            // SAFETY: both endpoints were checked; every j is within the run.
-            for j in 0..len { unsafe { *out.get_unchecked_mut(start.wrapping_add_signed(step * j as isize)) = nth(items, k + j) } }
+            let item = Cell { starts: [0; CELL], runs: 1, len: 1, rev: false, fills: 0 };
+            // SAFETY: `windows_into` writes only units read from `items`, which hold items of `out`'s type.
+            windows_into::<1, T::Unit>(unsafe { written_as(&mut out[base..]) }, units(items), start, step, len, &item, k);
         }
         Steps::Rotated { len, .. } => {
             let mut k = k;
@@ -408,9 +425,9 @@ fn scatter_axis<T: Item>(out: &mut [T], items: &[T], base: usize, axis: &Steps, 
             let border = |out: &mut [T], positions: std::ops::Range<usize>| {
                 for j in positions { if let Some(q) = edged(edge, start + j as i128, size) { out[base + q * stride] = nth(items, k + j) } }
             };
-            border(out, 0..before);
+            if edge != Edge::Fill { border(out, 0..before); }
             scatter_axis(out, items, base, &Steps::Stride { start: lo * stride, len: middle, step: stride as isize }, &[], k + before);
-            border(out, before + middle..len);
+            if edge != Edge::Fill { border(out, before + middle..len); }
         }
     }
 }

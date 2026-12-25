@@ -110,6 +110,8 @@ fn tiles<const P: usize, S: Copy, D>(src: &[S], ls: usize, dst: &mut [D], ld: us
 pub trait Inner<T> {
     /// The type of each result.
     type Out: Copy + Default;
+    /// Whether [`Self::inner_mapped_into`] reads mapped operands directly rather than copying them into [`Self::inner_into`].
+    const MAPPED: bool = false;
     /// The `m`×`n` inner product of `a`, an `m`×`k` matrix, and `b`, a `k`×`n` matrix, both row-major, written row-major into `out`, which holds `m`×`n` items. `size` is `[m, k, n]`. Where `k` is 0, each result is the identity of `f`. An integer result that doesn't fit its type panics, where `checked_into` gives `false`.
     fn inner_into(&self, a: &[T], b: &[T], size: [usize; 3], out: &mut [Self::Out]);
     /// `inner_into`'s results, as a new row-major matrix.
@@ -338,7 +340,7 @@ impl Inner<bool> for OrAnd {
     type Out = bool;
     #[inline]
     fn inner_into(&self, a: &[bool], b: &[bool], size: [usize; 3], out: &mut [bool]) {
-        if size[0] * size[1] * size[2] <= DIRECT_WORK { direct::<bool, bool, OrAnd>(a, b, size, out) } else { packed::<false>(a, b, size, out) }
+        if work_steps(size) <= DIRECT_WORK { direct::<bool, bool, OrAnd>(a, b, size, out) } else { packed::<false>(a, b, size, out) }
     }
 }
 
@@ -346,7 +348,7 @@ impl Inner<bool> for AndOr {
     type Out = bool;
     #[inline]
     fn inner_into(&self, a: &[bool], b: &[bool], size: [usize; 3], out: &mut [bool]) {
-        if size[0] * size[1] * size[2] <= DIRECT_WORK { direct::<bool, bool, AndOr>(a, b, size, out) } else { packed::<true>(a, b, size, out) }
+        if work_steps(size) <= DIRECT_WORK { direct::<bool, bool, AndOr>(a, b, size, out) } else { packed::<true>(a, b, size, out) }
     }
 }
 
@@ -450,7 +452,7 @@ fn filled<T: Clone>(n: usize, x: T) -> Vec<T> {
 fn tiled_into<S: Source<T> + Copy + Sync, T: Copy + Default + Send + Sync, P: Pair<T>, const MR: usize, const NR: usize>(
     a: &[S], b: &[S], [m, k, n]: [usize; 3], c: &mut [P::Out], kernel: impl Fn(&[T], &[T], &mut [[P::Out; NR]; MR], bool) + Sync) {
     assert!(a.len() == m * k && b.len() == k * n && c.len() == m * n, "`a` must hold `m`×`k` items, `b` `k`×`n` and `c` `m`×`n`");
-    if m * k * n <= DIRECT_WORK { return direct::<S, T, P>(a, b, [m, k, n], c); }
+    if work_steps([m, k, n]) <= DIRECT_WORK { return direct::<S, T, P>(a, b, [m, k, n], c); }
     let f = <S as Source<T>>::read;
     product::<T, P, MR, NR>(
         c, n, |rows, p0, out| strip(a, k, false, rows, p0, out, f), |columns, p0, out| strip(b, n, true, columns, p0, out, f), [m, k, n], true, Part::Whole,
@@ -458,7 +460,11 @@ fn tiled_into<S: Source<T> + Copy + Sync, T: Copy + Default + Send + Sync, P: Pa
 }
 
 /// The most steps, `m`×`k`×`n`, of a product that [`direct`] computes, where packing the operands for the tiled kernels, or calling Accelerate, costs more than the steps. Measured on 22 October 2026 on an M5 Max, a stack of 4,096 products of 4×4 matrices cost 9.3 copies this way, against 25 on Accelerate and 38 on the packed kernels. A stack of 1,024 products of 8×8 matrices cost 10.1 copies this way, against 10.3 on Accelerate and 9.7 on the packed kernels, so the threshold stays below them.
-const DIRECT_WORK: usize = 64;
+#[doc(hidden)] pub const DIRECT_WORK: usize = 64;
+
+/// Saturating `m`×`k`×`n` work count so 32-bit targets and checked builds never wrap.
+#[inline(always)]
+fn work_steps([m, k, n]: [usize; 3]) -> usize { m.saturating_mul(k).saturating_mul(n) }
 
 /// `P`'s inner product of `a` and `b`, written into `c`, which holds `m`×`n` items, by a plain loop. Each item reads as `T` through [`Source`]. Each result folds its row of `a` with its column of `b` in order, in a register, as the tiled kernels do on every target, NaN included. Four results of a row fold side by side, which vectorises, and the row's last columns fold one at a time. Nothing is packed or allocated.
 // A stack of tiny products calls this once for each cell. Once the loop vectorizer ran before thin LTO's import step, this body grew too large to import into `product_at`, and the call cost a stack of 64 2×2 Boolean products about 600 instructions.
@@ -604,7 +610,7 @@ macro_rules! wrapped_narrow {
             type Out = i32;
             fn inner_into(&self, a: &[$t], b: &[$t], size @ [m, k, n]: [usize; 3], out: &mut [i32]) {
                 assert!(a.len() == m * k && b.len() == k * n && out.len() == m * n, "`a` must hold `m`×`k` items, `b` `k`×`n` and `out` `m`×`n`");
-                if m * k * n > DIRECT_WORK && exactly(&PlusTimes, a, b, size, $largest(a, b) * k as u128, accelerated(), out, |x| x as i32) { return }
+                if work_steps(size) > DIRECT_WORK && exactly(&PlusTimes, a, b, size, $largest(a, b) * k as u128, accelerated(), out, |x| x as i32) { return }
                 times_i32_into(a, b, size, out)
             }
         }
@@ -621,7 +627,7 @@ impl Inner<half::f16> for PlusTimes {
     type Out = f32;
     fn inner_into(&self, a: &[half::f16], b: &[half::f16], size @ [m, k, n]: [usize; 3], c: &mut [f32]) {
         assert!(a.len() == m * k && b.len() == k * n && c.len() == m * n, "`a` must hold `m`×`k` items, `b` `k`×`n` and `c` `m`×`n`");
-        if m * k * n <= DIRECT_WORK { return direct::<half::f16, f32, PlusTimes>(a, b, size, c); }
+        if work_steps(size) <= DIRECT_WORK { return direct::<half::f16, f32, PlusTimes>(a, b, size, c); }
         dispatch!(half_products_accelerated(a, b, size, c), half_products_native(a, b, size, c))
     }
 }
@@ -1117,6 +1123,7 @@ macro_rules! tiled {
         }
         impl Inner<$t> for PlusTimes {
             type Out = $t;
+            const MAPPED: bool = true;
             fn inner_ops(&self, a: &[$t], b: &[$t], [oa, ob]: [Orientation; 2], [m, k, n]: [usize; 3]) -> Vec<$t> {
                 assert!(a.len() == m * k && b.len() == k * n, "`a` must hold `m`×`k` items and `b` `k`×`n`");
                 <$t>::multiply(Matrix::oriented(a, oa, [m, k]), Matrix::oriented(b, ob, [k, n]), [m, k, n])
@@ -1124,7 +1131,7 @@ macro_rules! tiled {
             #[inline]
             fn inner_into(&self, a: &[$t], b: &[$t], [m, k, n]: [usize; 3], c: &mut [$t]) {
                 assert!(a.len() == m * k && b.len() == k * n && c.len() == m * n, "`a` must hold `m`×`k` items, `b` `k`×`n` and `c` `m`×`n`");
-                if m * k * n <= DIRECT_WORK { return direct::<$t, $t, PlusTimes>(a, b, [m, k, n], c) }
+                if work_steps([m, k, n]) <= DIRECT_WORK { return direct::<$t, $t, PlusTimes>(a, b, [m, k, n], c) }
                 <$t>::gemm(c, n, Matrix::rows(a, k), Matrix::rows(b, n), [m, k, n], <$t>::one(), <$t>::zero())
             }
             fn inner_mapped_into(&self, a: Mapped<'_, $t>, b: Mapped<'_, $t>, orientations: [Orientation; 2], size: [usize; 3], out: &mut [$t]) { blocked(a, b, orientations, size, out) }
@@ -1357,21 +1364,25 @@ fn product<T: Copy + Default + Send + Sync, P: Pair<T>, const MR: usize, const N
     let panel = if parallel::threads() == 1 { SERIAL_PANEL / size_of::<T>() } else { PANEL };
     let depth = (panel / (width * KC)).clamp(1, k.div_ceil(KC)) * KC;
     let mut bp = Vec::with_capacity(width * depth.min(k));
+    let mut serial_slots = Vec::<MaybeUninit<T>>::new();
+    let lower = matches!(part, Part::Lower);
     for jc in (0..n).step_by(NC) {
-        let nc = NC.min(n - jc);
+        if lower && jc >= m { break; }
+        let (nc, row0) = (NC.min(n - jc), if lower { jc } else { 0 });
+        let active = m - row0;
         for pp in (0..k).step_by(depth) {
             let kp = depth.min(k - pp);
             let unit = NR * kp;
-            let work = m * kp * nc;
+            let work = work_steps([active, kp, nc]);
             let threads = if work < 2 * BAND_WORK { 1 } else { parallel::threads().min((work / THREAD_WORK).isqrt()) };
-            let band_rows = if threads == 1 { m } else { m.div_ceil((work / BAND_WORK).min(4 * threads)).next_multiple_of(MR).min(MC) };
+            let band_rows = if threads == 1 { active } else { active.div_ceil((work / BAND_WORK).min(4 * threads)).next_multiple_of(MR).min(MC) };
             let pack_b = |at: usize, units: &mut [MaybeUninit<T>]| {
                 for p0 in (0..kp).step_by(ROWS) {
                     let rows = ROWS.min(kp - p0);
                     for (u, strip) in units.chunks_exact_mut(unit).enumerate() {
                         let s = at / unit + u;
                         let (j, lines) = (jc + s * NR, NR.min(nc - s * NR));
-                        pack::<_, NR>(&mut strip[p0 * NR..][..rows * NR], rows, lines, |first, ln, steps| b([j + first, ln], pp + p0, steps));
+                        b([j, lines], pp + p0, strip[p0 * NR..][..rows * NR].as_chunks_mut::<NR>().0);
                     }
                 }
                 true
@@ -1381,20 +1392,17 @@ fn product<T: Copy + Default + Send + Sync, P: Pair<T>, const MR: usize, const N
                 slice::appended(&mut bp, nc.div_ceil(NR) * unit, |slots| if threads == 1 { pack_b(0, slots) } else { parallel::split(slots, unit, &pack_b) })
             };
             let (a, bp, kernel) = (&a, &bp[..], &kernel);
-            let lower = matches!(part, Part::Lower);
-            parallel::pieces_of(c, band_rows * ldc, threads, &move |first, band| {
-                let (i0, i1) = (first / ldc, (first / ldc + band_rows).min(m));
-                let mut slots = Box::<[T]>::new_uninit_slice(MC.min(i1 - i0).next_multiple_of(MR) * KC.min(kp));
+            let run_band = |i0: usize, i1: usize, band: &mut [P::Out], slots: &mut [MaybeUninit<T>]| {
                 for step in 0..kp.div_ceil(KC) {
                     let pc = pp + step * KC;
                     let (kc, load) = (KC.min(k - pc), pc > 0 || !start);
                     for ic in (i0..i1).step_by(MC) {
                         let mc = MC.min(i1 - ic);
-                        if lower && ic + mc <= jc { continue; }
-                        let ap = pack::<_, MR>(&mut slots, kc, mc, |first, lines, steps| a([ic + first, lines], pc, steps));
-                        for jb in (0..nc).step_by(SWEEP) {
+                        let ap = pack::<_, MR>(slots, kc, mc, |first, lines, steps| a([ic + first, lines], pc, steps));
+                        let col_end = if lower { nc.min(ic + mc - jc) } else { nc };
+                        for jb in (0..col_end).step_by(SWEEP) {
                             for ir in (0..mc).step_by(MR) {
-                                for jr in (jb..nc.min(jb + SWEEP)).step_by(NR) {
+                                for jr in (jb..col_end.min(jb + SWEEP)).step_by(NR) {
                                     let bj = &bp[jr / NR * unit + step * NR * KC..][..NR * kc];
                                     if lower && ic + ir + MR.min(mc - ir) <= jc + jr { continue; }
                                     let (rows, cols) = (MR.min(mc - ir), NR.min(nc - jr));
@@ -1415,8 +1423,19 @@ fn product<T: Copy + Default + Send + Sync, P: Pair<T>, const MR: usize, const N
                         }
                     }
                 }
-                true
-            });
+            };
+            if threads == 1 {
+                let need = MC.min(active).next_multiple_of(MR) * KC.min(kp);
+                if serial_slots.len() < need { serial_slots.resize(need, MaybeUninit::uninit()); }
+                run_band(row0, m, &mut c[row0 * ldc..], &mut serial_slots[..need]);
+            } else {
+                parallel::pieces_of(&mut c[row0 * ldc..], band_rows * ldc, threads, &move |first, band| {
+                    let (i0, i1) = (row0 + first / ldc, (row0 + first / ldc + band_rows).min(m));
+                    let mut slots = Box::<[T]>::new_uninit_slice(MC.min(i1 - i0).next_multiple_of(MR) * KC.min(kp));
+                    run_band(i0, i1, band, &mut slots);
+                    true
+                });
+            }
         }
     }
 }

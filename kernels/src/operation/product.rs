@@ -117,6 +117,7 @@ fn product_typed<T: crate::buffer::Cast, P: crate::linalg::Inner<T>>(
     if !variant.wrapping && matches!(P::Out::DTYPE, DType::Integer(w) if k > i64::MAX as usize || !w.holds(k as i64)) { return Ok(false); }
     let (r, frame_shape) = (matrix.frame_rank, &plan.layout.shape()[..matrix.frame_rank]);
     let frames = crate::layout::count(frame_shape);
+    if frames == 0 || m == 0 || n == 0 { *output = P::Out::buffer(Vec::new()); return Ok(true); }
     // Each operand's walk over the frames and the matrix axes `[m, n, k]`, composed once where it reads its source positionally: a frame moves only the walk's base. A source of another dtype converts to `T` once, whole.
     let walked: Vec<usize> = frame_shape.iter().copied().chain([m, n, k]).collect();
     let positional = positional.map(|p| match p { Some((view, map)) => map.entries(&walked).map(|(base, steps)| (view, base, steps)), _ => None });
@@ -125,53 +126,57 @@ fn product_typed<T: crate::buffer::Cast, P: crate::linalg::Inner<T>>(
         if let Some((view, ..)) = p && T::of(*view).is_none() { T::extend_cast(*view, view.len(), variant.checked, cast)?; }
     }
     let walks = std::array::from_fn::<_, 2, _>(|i| positional[i].as_ref().map(|(view, base, steps)| (T::of(*view).unwrap_or(&casts[i][..]), *base, steps)));
-    let mut result = Vec::with_capacity(plan.layout.count());
+    let mut result = Vec::with_capacity(frames * m * n);
+    result.resize(frames * m * n, P::Out::default());
     let overflow = || if variant.checked { Err(Error::new(Kind::Overflow, "product does not fit its integer result")) } else { Ok(false) };
-    let mut multiply = |a: Mapped<'_, T>, b: Mapped<'_, T>| -> Result<bool, Error> {
-        let start = result.len();
-        result.resize(start + m * n, P::Out::default());
-        if T::DTYPE.is_integral() {
-            let (mut ab, mut bb) = (Vec::new(), Vec::new());
-            if !pair.checked_into(a.read(0, m * k, &mut ab), b.read(0, k * n, &mut bb), matrix.size, &mut result[start..]) { return overflow(); }
-        } else { pair.inner_mapped_into(a, b, [Orientation::Normal; 2], matrix.size, &mut result[start..]); }
+    let mut scratch = [Vec::new(), Vec::new()];
+    let multiply = |a: Mapped<'_, T>, b: Mapped<'_, T>, out: &mut [P::Out], [ab, bb]: &mut [Vec<T>; 2]| -> Result<bool, Error> {
+        if !P::MAPPED {
+            if !pair.checked_into(a.read(0, m * k, ab), b.read(0, k * n, bb), matrix.size, out) { return overflow(); }
+        } else { pair.inner_mapped_into(a, b, [Orientation::Normal; 2], matrix.size, out); }
         Ok(true)
     };
     if let [Some((a, a0, a_steps)), Some((b, b0, b_steps))] = &walks {
-        // A frame's matrix along axes `axes` of `[m, n, k]`, at the first item of axis `other`, which the operand doesn't step along.
-        let matrix_at = |base: usize, steps: &[Steps], frame: usize, axes: [usize; 2], other: usize| {
-            Some(Walked::from(Mapping::Steps { base: Steps::reach(base, &steps[..r], frame)? + steps[r + other].get(0)?,
-                steps: axes.map(|a| steps[r + a].clone()).into() }))
-        };
-        // Where both matrix axes of each operand step evenly, a stack takes each frame's two matrices as row-major slices (`frame_matrix`), so a tiny product runs `Inner`'s direct loop with nothing allocated per frame.
+        // Where both matrix axes of each operand step evenly, non-mapped pairs, tiny products, and row-major stacks take each frame's matrices as slices (`frame_matrix`) without `Walked` setup; larger non-contiguous mapped stacks fall through to `inner_mapped_into`.
         let strided = |steps: &[Steps], axes: [usize; 2], other: usize| match axes.map(|x| &steps[r + x]) {
             [&Steps::Stride { start: s0, step: t0, .. }, &Steps::Stride { start: s1, step: t1, .. }] => Some((steps[r + other].get(0)? + s0 + s1, [t0, t1])),
             _ => None,
         };
-        if frames > 1 && let (Some((ao, at)), Some((bo, bt))) = (strided(a_steps, [0, 2], 1), strided(b_steps, [2, 1], 0)) {
-            let (mut ab, mut bb) = (Vec::new(), Vec::new());
-            result.resize(frames * m * n, P::Out::default());
-            for frame in 0..frames {
+        if frames > 1
+            && let (Some((ao, at)), Some((bo, bt))) = (strided(a_steps, [0, 2], 1), strided(b_steps, [2, 1], 0))
+            && (!P::MAPPED || m.saturating_mul(k).saturating_mul(n) <= crate::linalg::DIRECT_WORK || row_major(at, [m, k]) && row_major(bt, [k, n]))
+        {
+            let [ab, bb] = &mut scratch;
+            for (frame, out) in result.chunks_exact_mut(m * n).enumerate() {
                 let (Some(fa), Some(fb)) = (Steps::reach(*a0, &a_steps[..r], frame), Steps::reach(*b0, &b_steps[..r], frame)) else { return Ok(false) };
-                let (x, y) = (frame_matrix(a, fa + ao, at, [m, k], &mut ab), frame_matrix(b, fb + bo, bt, [k, n], &mut bb));
-                if !pair.checked_into(x, y, matrix.size, &mut result[frame * m * n..][..m * n]) { return overflow(); }
+                let (x, y) = (frame_matrix(a, fa + ao, at, [m, k], ab), frame_matrix(b, fb + bo, bt, [k, n], bb));
+                if !pair.checked_into(x, y, matrix.size, out) { return overflow(); }
             }
-            *output = P::Out::buffer(result);
-            return Ok(true);
-        }
-        for frame in 0..frames {
-            let (Some(am), Some(bm)) = (matrix_at(*a0, a_steps, frame, [0, 2], 1), matrix_at(*b0, b_steps, frame, [2, 1], 0)) else { return Ok(false) };
-            if !multiply(Mapped { data: *a, mapping: &am }, Mapped { data: *b, mapping: &bm })? { return Ok(false); }
+        } else {
+            // A frame's matrix along axes `axes` of `[m, n, k]`, at the first item of axis `other`, which the operand doesn't step along.
+            let (Some(a_off), Some(b_off)) = (a_steps[r + 1].get(0), b_steps[r].get(0)) else { return Ok(false) };
+            let (mut a_map, mut b_map) = (Mapping::Steps { base: 0, steps: vec![a_steps[r].clone(), a_steps[r + 2].clone()] },
+                Mapping::Steps { base: 0, steps: vec![b_steps[r + 2].clone(), b_steps[r + 1].clone()] });
+            for (frame, out) in result.chunks_exact_mut(m * n).enumerate() {
+                let (Some(fa), Some(fb)) = (Steps::reach(*a0, &a_steps[..r], frame), Steps::reach(*b0, &b_steps[..r], frame)) else { return Ok(false) };
+                let Mapping::Steps { base: ab, .. } = &mut a_map else { unreachable!() };
+                let Mapping::Steps { base: bb, .. } = &mut b_map else { unreachable!() };
+                *ab = fa + a_off;
+                *bb = fb + b_off;
+                let (am, bm) = (Walked::new(std::borrow::Cow::Borrowed(&a_map)), Walked::new(std::borrow::Cow::Borrowed(&b_map)));
+                if !multiply(Mapped { data: *a, mapping: &am }, Mapped { data: *b, mapping: &bm }, out, &mut scratch)? { return Ok(false); }
+            }
         }
     } else {
-        for frame in 0..frames {
+        let (mut a_items, mut b_items) = (Vec::new(), Vec::new());
+        for (frame, out) in result.chunks_exact_mut(m * n).enumerate() {
             let base = frame * m * n * k;
             let left = expanded[0].remapped(Mapping::Steps { base, steps: vec![Steps::along(m, n * k), Steps::along(k, 1)].into() }, m * k, Missing::Invalid);
             let right = expanded[1].remapped(Mapping::Steps { base, steps: vec![Steps::along(k, 1), Steps::along(n, k)].into() }, k * n, Missing::Invalid);
             let reads = [Read { sources: inputs[0].sources, plan: &left }, Read { sources: inputs[1].sources, plan: &right }];
-            let (mut a_items, mut b_items) = (Vec::new(), Vec::new());
             let (a, am) = matrix_items::<T>(&reads[0], [m, k], variant.checked, &mut a_items)?;
             let (b, bm) = matrix_items::<T>(&reads[1], [k, n], variant.checked, &mut b_items)?;
-            if !multiply(Mapped { data: &a[..], mapping: &am }, Mapped { data: &b[..], mapping: &bm })? { return Ok(false); }
+            if !multiply(Mapped { data: &a[..], mapping: &am }, Mapped { data: &b[..], mapping: &bm }, out, &mut scratch)? { return Ok(false); }
         }
     }
     *output = P::Out::buffer(result);
@@ -198,9 +203,13 @@ fn matrix_items<'a, T: crate::buffer::Cast>(
     Ok((read_all(read, shape[0] * shape[1], checked, scratch)?, Walked::from(Mapping::Linear(1))))
 }
 
+/// Whether strides `[across_rows, across_cols]` read a `rows`×`cols` matrix in row-major order.
+fn row_major([ar, ac]: [isize; 2], [r, c]: [usize; 2]) -> bool { (r <= 1 || ar == c as isize) && (c <= 1 || ac == 1) }
+
 /// The `rows`×`cols` matrix of `data` from `at`, with `strides` across rows and across columns, as row-major items: `data`'s own items where they lie that way, and otherwise items gathered into `scratch`.
-fn frame_matrix<'a, T: Copy>(data: &'a [T], at: usize, [across_rows, across_cols]: [isize; 2], [rows, cols]: [usize; 2], scratch: &'a mut Vec<T>) -> &'a [T] {
-    if (rows <= 1 || across_rows == cols as isize) && (cols <= 1 || across_cols == 1) { return &data[at..at + rows * cols]; }
+fn frame_matrix<'a, T: Copy>(
+    data: &'a [T], at: usize, strides @ [across_rows, across_cols]: [isize; 2], size @ [rows, cols]: [usize; 2], scratch: &'a mut Vec<T>) -> &'a [T] {
+    if row_major(strides, size) { return &data[at..at + rows * cols]; }
     scratch.clear();
     scratch.extend((0..rows * cols).map(|ij| data[at.wrapping_add_signed((ij / cols) as isize * across_rows + (ij % cols) as isize * across_cols)]));
     scratch

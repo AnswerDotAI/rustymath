@@ -225,6 +225,8 @@ def test_matrix_layouts(threads):
             assert np.allclose(view.T @ view, dense.T @ dense, rtol=1e-5, atol=1e-6)
         for p, q in [(m[:, 1] @ m, b[:, 1] @ b), (m.T @ m[:, 1], b.T @ b[:, 1]), (rm.swapaxes(st, -1, -2) @ st, s.swapaxes(-1, -2) @ s), (st[:, ::-1] @ m.T, s[:, ::-1] @ b.T)]:
             assert np.allclose(p, q, rtol=1e-5, atol=1e-5)
+    for lhs, rhs in [((0, 3, 4), (0, 4, 2)), ((2, 0, 4), (2, 4, 3)), ((2, 3, 4), (2, 4, 0)), ((2, 3, 0), (2, 0, 4))]:
+        assert np.array_equal(rm.matmul(np.ones(lhs), np.ones(rhs)), np.zeros(lhs[:-1] + rhs[-1:]))
 
 def test_matrix_failures(threads):
     a = np.broadcast_to(np.eye(3), (2, 64, 3, 3)).copy()

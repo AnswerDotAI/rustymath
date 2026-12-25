@@ -15,7 +15,7 @@ pub(in crate::linalg) fn native<T: Tiled>(a: &[T], n: usize, vectors: bool) -> O
         Vec::new()
     } else if n > EIGH_CONQUER {
         // Divide and conquer gives the tridiagonal matrix's eigenvectors as the rows of Sᵀ. The reflections then turn S into V = Q S in place, acting on its rows 1 to n - 1.
-        let st = conquer(&mut d, &e[..n - 1], EIGH_CONQUER)?;
+        let st = conquer(&mut d, &mut e[..n - 1], EIGH_CONQUER)?;
         let s: Vec<T> = st.into_iter().map(T::from_real).collect();
         let mut v = transpose(&s, n, n);
         blocked(&w, &taus, n).apply(&mut v[n..], n);
@@ -144,30 +144,37 @@ fn implicit_ql<T: Scalar>(d: &mut [T::Real], e: &mut [T::Real], vt: &mut [T], n:
 }
 
 /// The eigen decomposition of the real symmetric tridiagonal matrix with diagonal `d` and subdiagonal `e`, by Cuppen's divide and conquer with Gu and Eisenstat's eigenvectors, as LAPACK's `dstedc` computes it. `d` ends holding the eigenvalues in ascending order. The rows of the `n`×`n` result are unit eigenvectors for them. Problems of at most `leaf` rows go to implicit QL. A matrix holding NaN or an infinity gives `None`.
-fn conquer<R: Native + Tiled<Real = R>>(d: &mut [R], e: &[R], leaf: usize) -> Option<Vec<R>> {
+fn conquer<R: Native + Tiled<Real = R>>(d: &mut [R], e: &mut [R], leaf: usize) -> Option<Vec<R>> {
     let n = d.len();
-    if n <= leaf.max(1) {
+    if d.iter().chain(e.iter()).any(|x| !x.is_finite()) { return None; }
+    let largest = d.iter().chain(e.iter()).fold(R::zero(), |m, x| m.max(x.abs()));
+    if largest == R::zero() { return Some(identity(n)); }
+    for x in d.iter_mut().chain(e.iter_mut()) { *x = *x / largest }
+    let st = if n <= leaf.max(1) {
         let mut st = identity(n);
-        let mut e = [e, &[R::zero()]].concat();
+        let mut e = [e as &[R], &[R::zero()]].concat();
         implicit_ql::<R>(d, &mut e, &mut st, n)?;
         let order = order_by(n, |i| d[i]);
         d.copy_from_slice(&rows_at(d, 1, &order));
-        return Some(rows_at(&st, n, &order));
-    }
-    let (n1, two) = (n / 2, R::one() + R::one());
-    let rho = e[n1 - 1];
-    if !rho.is_finite() { return None; }
-    // Tearing ρ out at the split leaves diag(T₀, T₁) + |ρ| w wᵀ, where w is 1 at rows n1 - 1 and n1, signed as ρ there.
-    d[n1 - 1] = d[n1 - 1] - rho.abs();
-    d[n1] = d[n1] - rho.abs();
-    let (d0, d1) = d.split_at_mut(n1);
-    let (s0, s1) = (conquer(d0, &e[..n1 - 1], leaf)?, conquer(d1, &e[n1..], leaf)?);
-    // In the halves' eigenvectors, w/√2 is z: the last components of T₀'s vectors and the first of T₁'s. The update is then 2|ρ| z zᵀ.
-    let n2 = n - n1;
-    let r = two.sqrt().recip();
-    let signed = if rho < R::zero() { -r } else { r };
-    let z: Vec<R> = (0..n1).map(|k| s0[k * n1 + n1 - 1] * r).chain((0..n2).map(|k| s1[k * n2] * signed)).collect();
-    Some(merge(d, &z, rho.abs() * two, &s0, &s1, n1))
+        rows_at(&st, n, &order)
+    } else {
+        let (n1, two) = (n / 2, R::one() + R::one());
+        let (e0, rest) = e.split_at_mut(n1 - 1);
+        let (rho, e1) = (rest[0], &mut rest[1..]);
+        // Tearing ρ out at the split leaves diag(T₀, T₁) + |ρ| w wᵀ, where w is 1 at rows n1 - 1 and n1, signed as ρ there.
+        d[n1 - 1] = d[n1 - 1] - rho.abs();
+        d[n1] = d[n1] - rho.abs();
+        let (d0, d1) = d.split_at_mut(n1);
+        let (s0, s1) = (conquer(d0, e0, leaf)?, conquer(d1, e1, leaf)?);
+        // In the halves' eigenvectors, w/√2 is z: the last components of T₀'s vectors and the first of T₁'s. The update is then 2|ρ| z zᵀ.
+        let n2 = n - n1;
+        let r = two.sqrt().recip();
+        let signed = if rho < R::zero() { -r } else { r };
+        let z: Vec<R> = (0..n1).map(|k| s0[k * n1 + n1 - 1] * r).chain((0..n2).map(|k| s1[k * n2] * signed)).collect();
+        merge(d, &z, rho.abs() * two, &s0, &s1, n1)
+    };
+    for x in d.iter_mut() { *x = *x * largest }
+    Some(st)
 }
 
 /// One eigenvalue or singular value of a merge: a root of the secular equation, by its index among the kept items, or a deflated item, by its position.
@@ -203,7 +210,7 @@ fn merge<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], rho: R, s0: &[R], s1
         d.copy_from_slice(&pd);
         return st;
     }
-    // Deflation. A negligible item of z leaves its eigenvalue and vector unchanged. A run of eigenvalues within `tol` of each other shares one eigenspace. A reflection within that space moves the run's part of z into its last item, deflating the others.
+    // Deflation. A negligible item of z leaves its eigenvalue and vector unchanged. A run of eigenvalues within `tol` of each other shares one eigenspace. A reflection within that space moves the run's part of z into its first item, deflating the others.
     for v in &mut pz { if (rho * *v).abs() <= tol { *v = zero } }
     let mut runs = Vec::new();
     let mut start = 0;
@@ -214,15 +221,10 @@ fn merge<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], rho: R, s0: &[R], s1
             end += 1;
         }
         let x = &mut pz[start..end];
-        let norm = euclidean(x);
-        if x.len() > 1 && norm != zero {
-            let last = x.len() - 1;
-            let beta = if x[last] < zero { norm } else { -norm };
-            let mut v = x.to_vec();
-            v[last] = v[last] - beta;
-            x.fill(zero);
-            x[last] = beta;
-            runs.push((start, (one + one) / dot(&v, &v), v));
+        if x.len() > 1 {
+            let tau = reflector(x);
+            if tau != zero { runs.push((start, tau, x[1..].to_vec())); }
+            x[1..].fill(zero);
         }
         start = end;
     }
@@ -244,26 +246,35 @@ fn merge<R: Native + Tiled<Real = R>>(d: &mut [R], z: &[R], rho: R, s0: &[R], s1
     values.extend((0..n).filter(|&i| pz[i] == zero).map(|i| (pd[i], Source::Deflated(i))));
     values.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
     // Build each update eigenvector in `p`'s order, then store it in the halves' original order for the products below.
+    let max_run = runs.iter().map(|(_, _, t)| t.len() + 1).max().unwrap_or(0);
     let mut rt = vec![zero; n * n];
     crate::parallel::split(&mut rt, n, &|first, rows| {
-        let mut row = filled(n, zero);
+        let mut seg = filled(max_run, zero);
+        let mut reflect_run = |out: &mut [R], start: usize, at: usize, value: R, tau: R, tail: &[R]| {
+            let s = &mut seg[..tail.len() + 1];
+            s.fill(zero);
+            s[at] = value;
+            apply_reflector(s, tau, tail);
+            for (r, &v) in s.iter().enumerate() { out[p[start + r]] = v }
+        };
         for (j, out) in rows.chunks_exact_mut(n).enumerate() {
-            row.fill(zero);
             match values[first / n + j].1 {
-                Source::Deflated(i) => row[i] = one,
+                Source::Deflated(i) => {
+                    let run = runs.partition_point(|(s, _, _)| *s <= i).checked_sub(1).map(|k| &runs[k]).filter(|(s, _, t)| i <= *s + t.len());
+                    if let Some((start, tau, tail)) = run { reflect_run(out, *start, i - start, one, *tau, tail) } else { out[p[i]] = one }
+                }
                 Source::Root(t) => {
                     let (shift, mu) = roots[t];
-                    for (s, &i) in kept.iter().enumerate() { row[i] = zk[s] / ((dk[s] - shift) - mu) }
-                    let norm = euclidean(&row);
-                    for v in row.iter_mut() { *v = *v / norm }
+                    let norm = kept.iter().zip(&dk).zip(&zk).fold(zero, |s, ((&i, &di), &zi)| {
+                        let v = zi / ((di - shift) - mu);
+                        out[p[i]] = v;
+                        v.mla::<FUSED>(v, s)
+                    }).sqrt();
+                    if kept.len() * 2 >= n && norm > zero { for v in out.iter_mut() { *v = *v / norm } }
+                    else { for &i in &kept { out[p[i]] = out[p[i]] / norm } }
+                    for (start, tau, tail) in &runs { reflect_run(out, *start, 0, out[p[*start]], *tau, tail) }
                 }
             }
-            for (start, c, v) in &runs {
-                let segment = &mut row[*start..*start + v.len()];
-                let s = *c * dot(v, segment);
-                axpy(segment, -s, v);
-            }
-            for (i, &k) in p.iter().enumerate() { out[k] = row[i] }
         }
         true
     });

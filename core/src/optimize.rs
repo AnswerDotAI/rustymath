@@ -133,6 +133,9 @@ impl Method {
         ("gmres", Method::Gmres),
     ];
 
+    /// Whether this method can use derivatives: a gradient in [`minimize`], a Jacobian in [`solve`], or products with the transpose in [`solve_linear`].
+    pub fn uses_derivatives(self) -> bool { matches!(self, Method::Lbfgs | Method::LevenbergMarquardt | Method::Cg | Method::Minres | Method::Gmres) }
+
     /// The method a front runs for `task` on `variables` variables when [`Options::method`] is `None`. Minimizing, that's Brent's method for one variable, L-BFGS for an objective with a gradient and no bounds, Powell's method within bounds, and Nelder–Mead otherwise. Solving, it's Brent's method for one equation in one variable, and Levenberg–Marquardt otherwise. Solving linear equations, it's MINRES for least squares, and GMRES for a square system.
     pub fn choose(task: Task, variables: usize, bounded: bool) -> Method {
         match task {

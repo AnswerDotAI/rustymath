@@ -1075,6 +1075,9 @@ mod gather {
             (0, vec![Steps::table((0..10).collect()), along(4, 20)]),
             (0, vec![Steps::table(vec![3, Steps::FILL, 9, 0, 5, 1, 2, 7, 8, 4]), along(3, 40)]),
             (0, vec![along(9, 1), along(10, 30)]),
+            // Overlapping transposing strides (`m > stride`): scatter writes in order rather than transposing tiles.
+            (0, vec![along(6, 1), along(5, 3)]),
+            (0, vec![Steps::padded(-2, 10, 6, 1, rustymath::structure::Edge::Fill)]),
             (0, vec![along(4, 10), Steps::Stride { start: 2, len: 3, step: 0 }]),
             // Short cells whose runs pass `RUN` items: forwards along a stride, backwards, and along a table.
             (0, vec![along(5, 7), along(3, 40), along(9, 1)]),
@@ -1104,6 +1107,15 @@ mod gather {
                 assert_eq!(walked, listed);
             }
         }
+        let overlap = [along(6, 1), along(5, 3)];
+        let bits: Vec<bool> = (0..30).map(|i| i % 3 == 0).collect();
+        let (mut walked, mut listed) = (vec![false; 20], vec![false; 20]);
+        scatter_walk(&mut walked, &bits, 0, &overlap, |x| x);
+        scatter(&mut listed, &Steps::combined(0, &overlap), &bits, |x| x);
+        assert_eq!(walked, listed);
+        let mut empty = vec![1i64; 4];
+        scatter_walk(&mut empty, &[], 0, &[along(0, 1), along(3, 1)], |x| x);
+        assert_eq!(empty, [1; 4]);
         assert_eq!((Steps::run(0, &cases[0].1, 3, 5), Steps::run(0, &cases[0].1, 18, 5)), (Some((3, 1)), Some((18, 1))));
         assert_eq!(Steps::run(0, &[along(30, 2), along(1, 0)], 3, 20), Some((6, 2)));
         for (base, steps) in &cases {

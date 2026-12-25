@@ -43,7 +43,9 @@ impl<T: Overflowing> Ops<f64> for IntegerOps<T> {
     #[inline(always)]
     fn to_bits(&self, x: T) -> u64 { Into::<i64>::into(x) as u64 }
     #[inline(always)]
-    fn from_bits(&self, x: u64) -> T { T::low(if self.variant.dtype == crate::buffer::DType::Boolean { (x & 1) as i64 } else { x as i64 }) }
+    fn from_bits(&self, x: u64) -> T {
+        T::low(if const { std::mem::size_of::<T>() == 1 } && self.variant.dtype == crate::buffer::DType::Boolean { (x & 1) as i64 } else { x as i64 })
+    }
     #[inline(always)]
     fn number(&self, x: f64) -> T { T::low(x as i64) }
     #[inline(always)]
