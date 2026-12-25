@@ -100,6 +100,20 @@ def test_selection_and_statistics(threads):
     for f, args in [(s.partition, ([1], 1)), (s.argmin, ([],)), (s.quantile, ([1], -0.1)), (s.sort, ([1j],))]:
         with pytest.raises((ValueError, IndexError)): f(*args)
 
+def test_fold_groups():
+    x, i = np.arange(60) % 7 - 3, np.arange(60)
+    # Groups that repeat, as the last two do, total through partial results.
+    for groups in [i % 4, i % 2, i // 20]:
+        for name in ['add', 'multiply', 'maximum', 'minimum']:
+            expected = [getattr(np, name).reduce(x[groups == g]) for g in range(groups.max() + 1)]
+            for dtype in ['int16', 'int64', 'float32', 'float64']:
+                assert rm.fold_groups(getattr(rm, name), x.astype(dtype), groups).tolist() == expected
+    assert rm.fold_groups(rm.add, [.5, 1, 3, .25], [0, 2, 2, 0], n=4).tolist() == [.75, 0, 4, 0]
+    assert rm.fold_groups(rm.add, np.uint8([200, 100]), [0, 0]).tolist() == [300]
+    assert rm.fold_groups(rm.maximum, rm.array('abca'), [0, 1, 0, 1], n=3).tolist() == ['c', 'b', '\0']
+    for f, values, labels, n in [(rm.add, [1, 2], [0, -1], None), (rm.add, [1, 2], [0, 2], 2), (rm.add, [1, 2], [0], None), (rm.subtract, [1], [0], None)]:
+        with pytest.raises((ValueError, IndexError)): rm.fold_groups(f, values, labels, n)
+
 def test_tolerant_search():
     a = np.random.default_rng(0).integers(0, 50, (20, 30))
     vals, first, inverse, counts = map(np.asarray, rm.unique(a))

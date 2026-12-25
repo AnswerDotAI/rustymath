@@ -125,7 +125,7 @@ fn quantile_slice<F: Native>(k: &Quantile, _: &crate::recipe::NativeOps<{ crate:
 macro_rules! native_law {
     ($( $object:ident => $slice:ident $(valid $valid:ident)? ),+) => {$(
         impl crate::facts::Formula<1> for $object {
-            fn supports(&self, dtype: crate::buffer::DType) -> bool { matches!(dtype, crate::buffer::DType::Float(_)) }
+            const KINDS: crate::facts::Kinds = crate::facts::Kinds::FLOATS;
             const FAILS_NAN: bool = true;
             $(fn emit_valid<F: Float, O: crate::recipe::Ops<F> + ?Sized>(&self, _: crate::domain::Variant, o: &O, [p]: [O::V; 1], _: O::V) -> Option<(crate::error::Kind, O::B)> { Some((crate::error::Kind::Domain, $valid(o, p))) })?
             fn real<F: Native>(&self, ops: &crate::recipe::NativeOps<{ crate::FUSED }>, [x]: [F; 1]) -> Option<F> {

@@ -69,6 +69,8 @@ def test_and_or_product():
     product = rm.linalg.inner(rm.logical_and, rm.logical_or)
     assert np.array_equal(product(a, b), np.all(a[:, :, None] | b[None], axis=1))
     assert product(np.empty((2, 0), bool), np.empty((0, 3), bool)).all()
+    # A sum counts the pairs that `logical_and` holds for, though a maximum or an `or` of them runs as this product.
+    assert np.array_equal(rm.linalg.inner(rm.add, rm.logical_and)(a, b), np.sum(a[:, :, None] & b[None], axis=1))
 
 def test_general_inner(threads):
     inner = rm.linalg.inner

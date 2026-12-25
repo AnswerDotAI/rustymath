@@ -123,8 +123,6 @@ pub trait Reduction<T> {
     /// Appends the running folds of `data`'s lanes of `len` consecutive items to `out`, each lane from `start`, through a route that runs many short lanes at once, and gives whether every fold fits. A reduction without such a route gives `None` and appends nothing, as the default does. [`scan_along`] then runs the lanes itself. The Boolean reductions run lanes of 1 to 64 items through [`Logical`], 64 items to a word.
     #[inline]
     fn short_lanes(_data: &[T], _len: usize, _start: Option<Self::Total>, _out: &mut Vec<Self::Total>) -> Option<bool> where Self: Sized { None }
-    /// The most classes for which [`crate::search::ClassNumbers`] folds each class into four totals by position. Each step of a class's total waits on the last through memory, so a reduction whose step takes longer gains from the split over more classes.
-    const SPLIT: usize = 8;
 }
 
 /// A fold's total as an item of a buffer: an [`Element`] stores itself, a [`Scaled`] product stores its value, and [`Alternated`]'s total stores its fold without the parity of its count.
@@ -290,7 +288,6 @@ macro_rules! floats {
         impl<F: Native> Reduction<F> for $r {
             type Total = F;
             const COMMUTATIVE: bool = true;
-            const SPLIT: usize = 64;
             #[inline(always)]
             fn unit() -> F { F::$unit() }
             #[inline(always)]

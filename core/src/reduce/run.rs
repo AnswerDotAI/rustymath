@@ -70,11 +70,12 @@ impl Reduce {
             totals::<T, R>(folds, variant.checked, output)
         }))).unwrap_or_else(|| Err(Error::new(Kind::Domain, "reduction does not support this dtype")))
     }
-    /// The fold by this reduction of each group of `input` that `groups` gives, in group order (`Grouping::fold`).
-    pub fn run_groups(self, variant: crate::domain::Variant, groups: &impl crate::search::Grouping, input: View<'_>, output: &mut Buffer) -> Result<(), Error> {
-        native_reduction!(self, variant.dtype, variant.fails_on_overflow(), |R, T| Some(items::<T>(input).and_then(|data| totals::<T, R>(
-            groups.fold::<T, R>(data), variant.checked, output
-        )))).unwrap_or_else(|| Err(Error::new(Kind::Domain, "reduction does not support this dtype")))
+    /// `count` of this reduction's fold of no items (`Reduction::unit`), in the type it totals in.
+    pub fn units(self, variant: crate::domain::Variant, count: usize) -> Option<Buffer> {
+        native_reduction!(self, variant.dtype, variant.fails_on_overflow(), |R, T| Some(<R as Reduction<T>>::Total::buffer_of(vec![
+            <R as Reduction<T>>::unit();
+            count
+        ])))
     }
     #[inline(never)]
     pub fn inverse_pieces(self, variant: crate::domain::Variant, dims: [usize; 3], pieces: &Pieces<'_>) -> Result<Option<Buffer>, Error> {

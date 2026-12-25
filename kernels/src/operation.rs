@@ -121,6 +121,7 @@ impl<K: crate::facts::Formula<N>, const N: usize> Application for Definition<K, 
     }
     fn has_exact(&self) -> bool { K::HAS_EXACT }
     fn integer(&self, variant: crate::domain::Variant, args: &[i64]) -> Result<i64, Error> {
+        if const { !K::KINDS.integer } { return no_body(); }
         let x: [i64; N] = args.try_into().map_err(|_| Error::new(Kind::Length, "scalar operand count changed"))?;
         let width = match variant.dtype {
             DType::Integer(w) => w, DType::Boolean => Width::U8,
@@ -132,6 +133,7 @@ impl<K: crate::facts::Formula<N>, const N: usize> Application for Definition<K, 
         })
     }
     fn real(&self, variant: crate::domain::Variant, args: &[f64], settings: Settings, repair: bool) -> Result<f64, Error> {
+        if const { !K::KINDS.float } { return no_body(); }
         let x: [f64; N] = args.try_into().map_err(|_| Error::new(Kind::Length, "scalar operand count changed"))?;
         let ops = settings.ops();
         match variant.dtype {
@@ -144,6 +146,7 @@ impl<K: crate::facts::Formula<N>, const N: usize> Application for Definition<K, 
         }
     }
     fn complex(&self, variant: crate::domain::Variant, args: &[num_complex::Complex64], settings: Settings) -> Result<num_complex::Complex64, Error> {
+        if const { !K::KINDS.complex } { return no_body(); }
         let x: [num_complex::Complex64; N] = args.try_into().map_err(|_| Error::new(Kind::Length, "scalar operand count changed"))?;
         let ops = settings.ops();
         match variant.dtype {
@@ -191,9 +194,9 @@ impl<K: crate::facts::Formula<N>, const N: usize> Application for Definition<K, 
     ) -> Option<NativeProduct> { product_for::<K, N>(&self.object, variant, fold, boolean_inputs, wanted, settings) }
     fn map(
         &self, variant: crate::domain::Variant, inputs: Inputs<'_, '_>, range: std::ops::Range<usize>, settings: Settings, repair: bool, judged: bool,
-        output: &mut Output<'_, '_>) -> Result<(), Error> { map_formula::<K, N>(&self.object, variant, inputs, range, settings, repair, judged, output) }
+        output: &mut Output<'_, '_>) -> Result<(), Error> { self.object.map_formula(variant, inputs, range, settings, repair, judged, output) }
     fn binary(&self, variant: crate::domain::Variant, settings: Settings, route: Route<'_>, output: &mut Buffer) -> Result<(), Error> {
-        binary_formula::<K, N>(&self.object, variant, settings, route, output)
+        self.object.binary_formula(variant, settings, route, output)
     }
 }
 
@@ -227,7 +230,9 @@ impl Kernel {
         if real_part && let DType::Complex(width) = kernel.result { kernel.result = DType::Float(width.into()); }
         Ok(Some(kernel))
     }
+    /// The kernel for `object` at `variant`'s computing type. Panics where `object` has no body for that type (`Formula::supports`): `try_resolve` chooses one that it has.
     pub fn new<K: crate::facts::Formula<N>, const N: usize>(object: K, variant: crate::domain::Variant) -> Self {
+        assert!(object.supports(variant.dtype), "the formula has no body for {}", variant.dtype.name());
         Self::typed(object, variant, [variant.dtype; N])
     }
     /// The kernel for arguments of `types`, whose values bound the errors it can raise (`may_raise`).
@@ -401,14 +406,16 @@ impl Kernel {
     }
     pub fn truth_table(&self) -> Option<u8> { self.definition.truth_table() }
     pub fn total_dtype(&self) -> Option<DType> { self.fold()?.total_dtype(self.variant) }
+    /// The dtype of this kernel's folds of lanes of `len` items of type `input`. A maximum or minimum of characters totals their codes and gives a character, of an empty lane too (`characters::of_total`).
     pub fn fold_dtype(&self, input: DType, len: usize, seed: Option<DType>) -> DType {
+        if self.result == DType::Character { return DType::Character; }
         self.total_dtype()
             .or_else(|| if seed.is_none() && self.variant.fails_on_overflow() { self.inverse_fold()?.inverse_dtype(self.variant.dtype) } else { None })
             .unwrap_or_else(|| match (len, seed) { (0, Some(seed)) => seed, (1, None) if input != DType::Boolean => input, _ => self.result })
     }
-    /// The scan's result dtype. A seeded comparison stores only Boolean results; without a seed, each lane retains its original first item. Native reductions can accumulate at a wider type.
+    /// The scan's result dtype. A seeded comparison stores only Boolean results; without a seed, each lane retains its original first item. Native reductions can accumulate at a wider type. A scan of characters gives characters, as `fold_dtype` does.
     pub fn scan_dtype(&self, seeded: bool) -> DType {
-        if seeded && self.result == DType::Boolean { return DType::Boolean; }
+        if seeded && self.result == DType::Boolean || self.result == DType::Character { return self.result; }
         let carry = match self.variant.dtype { DType::Float(FloatWidth::F16) => DType::Float(FloatWidth::F32), dtype => dtype };
         self.total_dtype().unwrap_or_else(|| carry.common(self.result).unwrap_or(self.result))
     }
@@ -507,6 +514,13 @@ impl Kernel {
             }
             self.definition.binary(self.variant, settings, Route::Fold { dims, seed, direction, pieces }, output)
         })?;
+        self.folded(output, dtype)
+    }
+    /// `output`, a fold's totals, as `dtype`: codes that a fold of characters totals become characters.
+    fn folded(&self, output: &mut Buffer, dtype: DType) -> Result<(), Error> {
+        if dtype == DType::Character && let View::Integers(codes) = output.view() {
+            *output = char::buffer(with_ints!(codes, |codes| codes.iter().map(|&c| crate::characters::of_total(c.into())).collect()));
+        }
         finish(output, dtype, self.variant)
     }
     pub fn scan(
@@ -559,7 +573,7 @@ impl Kernel {
                 .binary(variant, settings, Route::Fold { dims: crate::layout::Lanes::new(shape, axis)?.dims(), seed, direction, pieces: &pieces }, output)
                 .map(|()| None)
         })?;
-        finish(output, dtype, self.variant).map(|()| order)
+        self.folded(output, dtype).map(|()| order)
     }
 }
 
@@ -694,6 +708,7 @@ macro_rules! with_binary_body {
         let ops = settings.ops();
         match variant.dtype {
             DType::Boolean | DType::Integer(_) => {
+                if const { !Self::KINDS.integer } { return no_body(); }
                 let width = match variant.dtype { DType::Integer(w) => w, _ => Width::U8 };
                 with_width!(width, $T => {
                     let ops = crate::recipe::IntegerOps::<$T>::new(variant);
@@ -703,18 +718,21 @@ macro_rules! with_binary_body {
                 })
             },
             DType::Float(FloatWidth::F16 | FloatWidth::F32) => {
+                if const { !Self::KINDS.float } { return no_body(); }
                 type $T = f32;
                 let $apply = { #[inline(always)] move |x: $T, y: $T| real_value(object, variant, &ops, std::array::from_fn(|i| if i == 0 { x } else { y }), true) };
                 let $compare = comparison_writer(object, &ops);
                 $body
             },
             DType::Float(FloatWidth::F64) => {
+                if const { !Self::KINDS.float } { return no_body(); }
                 type $T = f64;
                 let $apply = { #[inline(always)] move |x: $T, y: $T| real_value(object, variant, &ops, std::array::from_fn(|i| if i == 0 { x } else { y }), true) };
                 let $compare = comparison_writer(object, &ops);
                 $body
             },
             DType::Complex(w) => with_complex_width!(w, $T => {
+                if const { !Self::KINDS.complex } { return no_body(); }
                 let $apply = { #[inline(always)] move |x: $T, y: $T| complex_value(object, variant, &ops, std::array::from_fn(|i| if i == 0 { x } else { y })) };
                 let $compare = |_: $T, _: &[$T], _: bool, _: &mut Vec<bool>| None;
                 $body
@@ -805,8 +823,7 @@ fn complex_valid<K: crate::facts::Formula<N>, F: crate::Native, const N: usize>(
 fn real_value<K, F, const N: usize>(
     object: &K, variant: crate::domain::Variant, ops: &crate::recipe::NativeOps<{ crate::FUSED }>, x: [F; N], repair: bool) -> (F, Option<Kind>) where
     K: crate::facts::Formula<N>, F: crate::Native {
-    let result = if repair && object.emit_repair(ops, x) == Some(true) { crate::facts::Formula::repair_routine(object).map(|r| r.apply(x[0])) }
-    else { object.real(ops, x) };
+    let result = if repair && object.emit_repair(ops, x) == Some(true) { K::REPAIR.map(|r| r.apply(x[0])) } else { object.real(ops, x) };
     let Some(result) = result else { return (F::zero(), variant.checked.then_some(Kind::Domain)); };
     let error = if variant.checked { verdict(object, variant, ops, x, result) } else { None };
     (result, error)
@@ -837,6 +854,9 @@ fn complex_value<K, F, const N: usize>(
     let valid = !variant.checked || complex_valid::<K, F, N>(ops, x, result);
     (result, (!valid).then_some(Kind::Domain))
 }
+
+/// The error for a computing type that the formula has no body for (`Formula::KINDS`), which `Kernel::try_resolve` never picks.
+fn no_body<T>() -> Result<T, Error> { Err(Error::new(Kind::Domain, "function has no numerical body for these arguments")) }
 
 fn scalar_result<T>((value, error): (T, Option<Kind>)) -> Result<T, Error> {
     match error { Some(kind) => Err(Error::new(kind, "numerical argument is outside the function's domain")), None => Ok(value) }
@@ -873,4 +893,4 @@ mod fold;
 mod map;
 mod product;
 pub use {at::*, product::*};
-use {binary::*, fold::*, map::{Inputs, map_formula}};
+use {binary::*, fold::*, map::{Inputs, MapFormula}};

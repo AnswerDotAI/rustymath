@@ -667,7 +667,7 @@ mod search {
         let many: Vec<i32> = (0..20).map(|i| [10, 40, 30][i % 3]).collect();
         assert_eq!(index_of(&x, &many), (0..20).map(|i| [1, 4, 0][i % 3]).collect::<Vec<_>>());
         let n = numbered(&classes(&x));
-        assert_eq!((n.firsts.as_slice(), &*n.numbers.view().widened(), n.counts.as_slice()), (&[0, 1, 2][..], &[0i64, 1, 2, 1][..], &[1, 2, 1][..]));
+        assert_eq!((n.firsts.as_slice(), &*n.numbers.view().widened(), n.counts().as_slice()), (&[0, 1, 2][..], &[0i64, 1, 2, 1][..], &[1, 2, 1][..]));
         assert_eq!(n.numbers.view().tag(), rustymath::buffer::Width::U8);
         assert_eq!(classes(&x), [0, 1, 2, 1]);
         assert_eq!(sort_rows(x.len(), vec![x.iter().map(|&v| v as u32).collect()]), [1, 3, 2, 0]);
@@ -749,8 +749,6 @@ mod search {
         let x = [1u8, 2, 1];
         assert_eq!(view_index_of(u8::view(&x), f64::view(&[1., 256., -1., 2.]), Tolerance::DEFAULT).unwrap().unwrap(), [0, 3, 3, 1]);
         assert!(view_index_of(u8::view(&x), f64::view(&[1. + 1e-15]), Tolerance::DEFAULT).is_none());
-        let groups = rustymath::search::ClassNumbers { count: 2, numbers: &[0u8, 1, 0] };
-        assert_eq!(rustymath::search::Grouping::fold::<_, rustymath::reduce::Sum>(&groups, &[i64::MAX, 2, 1]), (vec![i64::MIN, 2], false));
         assert_eq!(find_with(&[2], &[2, 3], |i, j| Ok::<_, ()>([1, 2][i] == [1, 2, 1, 1, 2, 3][j])).unwrap(), [true, false, false, true, false, false]);
         assert_eq!(
             view_find(i16::view(&[1, 2]), &[2], u8::view(&[1, 2, 1, 1, 2, 3]), &[2, 3], Tolerance::EXACT), Some(vec![true, false, false, true, false, false])
@@ -1129,16 +1127,41 @@ mod gather {
             }
         }
     }
+    /// A grouped fold gives each group's total and fails where one overflows, both where groups take turns and where they repeat, whose writes total in four parts. Writes past the end change nothing, however far past.
+    #[test]
+    fn groups_fold() {
+        use rustymath::{array::Array, buffer::Ints, domain::Variant, gather::Writes, operation::{Kernel, Settings, WriteRoot, at}, tolerant::Tolerance};
+        let (kernel, settings) = (Kernel::new(rustymath::Add, Variant::checked(i64::DTYPE)), Settings { tolerance: Tolerance::EXACT });
+        let array = |x: &[i64]| Array::new([x.len()].into(), i64::buffer(x.to_vec())).unwrap();
+        let fold = |x: &[i64], groups: &[u8]| {
+            let mut out = i64::buffer(vec![]);
+            kernel.fold_groups(array(x).view().read(), Ints::U8(groups), 5, settings, &mut out).unwrap().map(|()| i64::vec(out).unwrap())
+        };
+        for groups in [(0..80).map(|i| i % 4).collect::<Vec<u8>>(), (0..80).map(|i| i % 2).collect(), (0..80).map(|i| i / 20).collect()] {
+            let mut x: Vec<i64> = (0..80).collect();
+            let mut totals = vec![0; 5];
+            for (&g, &x) in groups.iter().zip(&x) { totals[g as usize] += x; }
+            assert_eq!(fold(&x, &groups).unwrap(), totals);
+            x[0] = i64::MAX;
+            assert!(fold(&x, &groups).is_err());
+        }
+        let (root, ones) = (array(&[7]), array(&[1; 8]));
+        let mut out = i64::buffer(vec![]);
+        at(Some(&kernel), WriteRoot::Read(root.view().read()), &[1], ones.view().read(), Writes::Offsets(&[1 << 62; 8]), true, settings, &mut out).unwrap();
+        assert_eq!(i64::vec(out).unwrap(), [7]);
+    }
     /// Overlapping window writes accumulate every contribution at its source position.
     #[test]
     fn window_writes_accumulate() {
-        use rustymath::gather::Writes;
+        use rustymath::gather::{Writes, combine};
         let check = |source: &[usize], shape: &[usize], tables: Vec<Steps>| {
             let u: Vec<i64> = (1..=shape.iter().product::<usize>() as i64).collect();
             let mut scattered = vec![0; source.iter().product()];
             for (i, &x) in u.iter().enumerate() { scattered[Steps::reach(0, &tables, i).expect("windows read no fill")] += x; }
             let mut summed = vec![0; scattered.len()];
-            Writes::Walk { base: 0, steps: &tables }.combine(&mut summed, rustymath::Arg::Many(&u), |a, x| (a + x, None::<()>));
+            Writes::Walk { base: 0, steps: &tables }.runs_while(&mut |k, run| {
+                combine(summed.as_chunks_mut::<1>().0, run, rustymath::Arg::Many(&u[k..][..run.len()]), |a, x| (a + x, None::<()>)).is_none()
+            });
             assert_eq!(summed, scattered, "{tables:?}");
             let mut target = rustymath::array::Array::new(source.to_vec().into(), f64::buffer(vec![3.; scattered.len()])).unwrap();
             let values = rustymath::array::Array::new(shape.to_vec().into(), f64::buffer(u.iter().map(|&v| v as f64).collect())).unwrap();
@@ -1181,6 +1204,18 @@ mod gather {
         assert_ne!(table, table.clone().scaled(2));
         assert_ne!(table, Table::indices(values, 5, None));
         assert_ne!(table.slice(0, 2), table.slice(1, 2));
+    }
+    /// Which position a float names doesn't depend on its width or on the items beside it, at a tolerance that rounds up in 32 bits.
+    #[test]
+    fn float_positions_name_their_own_item() {
+        use rustymath::{gather::{Steps, Table}, structure::index_table, tolerant::Tolerance};
+        let t = Tolerance::new(0.249999999).unwrap();
+        for (x, expected) in [(vec![0.75], vec![Steps::FILL]), (vec![0.75, 2.], vec![Steps::FILL, 2]), (vec![0.8, -1.], vec![1, 2])] {
+            let narrow = x.iter().map(|&v| v as f32).collect();
+            for values in [f64::buffer(x), f32::buffer(narrow)] {
+                assert_eq!(index_table(std::sync::Arc::new(values), 3, t).unwrap(), Table::new(expected.clone()));
+            }
+        }
     }
 
     /// Index arrays pair by broadcasting and take the place of the first one, while a range keeps its axis in place. With one index array, pairing is the cross product.
@@ -1229,26 +1264,26 @@ mod gather {
     #[test]
     fn index_arrays_read_past_edges() {
         use rustymath::{gather::{Steps, Table}, layout::Layout, structure::{Edge, Selector, select}};
-        const F: usize = Steps::FILL;
-        let s: Vec<i64> = (0..24).collect();
-        // The rows of a 4 by 6 array at `positions`, checked against a table of them.
-        let rows = |positions: &[usize]| {
+        const N: usize = 256;
+        let s: Vec<i64> = (0..6 * N as i64).collect();
+        // The rows of an `N` by 6 array at `positions`, checked against a table of them.
+        let rows = |positions: Vec<usize>| {
             let layout = Layout::from([positions.len()]).with_names(vec![Some("r".into())]).unwrap();
-            let plan =
-                select(&Layout::from([4, 6]), vec![Selector::Indices { layout, positions: Table::new(positions.to_vec()) }, Selector::All], true).unwrap();
-            let table = Steps::table(positions.iter().map(|&p| if p == F { F } else { 6 * p }).collect());
+            let table = Steps::table(positions.iter().map(|&p| if p == Steps::FILL { p } else { 6 * p }).collect());
+            let plan = select(&Layout::from([N, 6]), vec![Selector::Indices { layout, positions: Table::new(positions) }, Selector::All], true).unwrap();
             assert_eq!(read(&s, 0, &plan.steps), read(&s, 0, &[table, along(6, 1)]));
             plan.steps[0].clone()
         };
-        let padded = |start, len, edge| Steps::Padded { start, len, size: 4, stride: 6, edge };
-        assert_eq!(rows(&[3, 0, 1, 2]), Steps::Rotated { shift: 3, len: 4, stride: 6 });
-        assert_eq!(rows(&[3, 0, 1]), padded(-1, 3, Edge::Wrap));
-        assert_eq!(rows(&[F, 0, 1, 2, 3, F]), padded(-1, 6, Edge::Fill));
-        assert_eq!(rows(&[1, 2, 3, F]), padded(1, 4, Edge::Fill));
-        assert_eq!(rows(&[0, 0, 0, 1]), padded(-2, 4, Edge::Clamp));
-        assert_eq!(rows(&[2, 1, 0, 1]), padded(-2, 4, Edge::Reflect));
-        assert_eq!(rows(&[1, 0, 0, 1]), padded(-2, 4, Edge::Symmetric));
-        assert!(matches!(rows(&[2, 0, 3, 1]), Steps::Table(_)));
+        for (_, edge) in Edge::MODES {
+            for (start, len) in [(-2, N + 4), (-2, N), (3, N)] {
+                let positions = (start..start + len as i64).map(|p| edge.position(p, N).unwrap_or(Steps::FILL)).collect();
+                assert_eq!(rows(positions), Steps::padded(start.into(), len, N, 6, edge));
+            }
+        }
+        // Lists that cycle through the axis, or mostly repeat one end, stay tables.
+        for positions in [(0..4 * N).map(|p| p % N).collect(), (0..N).map(|p| p.saturating_sub(N / 2)).collect()] {
+            assert!(matches!(rows(positions), Steps::Table(_)));
+        }
     }
     /// A padded axis reads its edge mode's positions past its ends. Centred windows of 3 over 4 items read one position before the axis and one after it. A padded size of 0 is an error.
     #[test]
@@ -1264,7 +1299,7 @@ mod gather {
         assert_eq!(read(Edge::Fill), [-1, 10, 11, 12, 13, -1]);
         assert!(Windows::new(&[0], &[], |_| Some(Edge::Fill), &[4]).is_err());
     }
-    /// A composed walk reads what walking one walk and then the other reads. `spreads` and `rereads` find walks that read an item more than once or read a fill.
+    /// A composed walk reads what walking one walk and then the other reads.
     #[test]
     fn walks_compose() {
         let s: Vec<i64> = (0..600).collect();
@@ -1295,7 +1330,5 @@ mod gather {
         assert!(walk.base == 10 && walk.along == [Some(1)] && matches!(walk.steps[..], [Steps::Stride { start: 2, len: 3, step: 1 }]));
         assert!(Walk::new(&[Steps::Stride { start: 3, len: 1, step: 0 }, along(3, 1)], &[3], &[4, 5]).is_none());
         assert!(Walk::new(&[Steps::Stride { start: 2, len: 1, step: 0 }, Steps::Rotated { shift: 1, len: 6, stride: 1 }], &[6], &[10]).is_none());
-        assert!(along(3, 0).spreads() && Steps::table(vec![1, 1]).spreads() && !Steps::Rotated { shift: 1, len: 4, stride: 1 }.spreads());
-        assert!(Steps::rereads(&[along(8, 1), along(3, 1)], &[10]) && !Steps::rereads(&[along(10, 1)], &[10]));
     }
 }

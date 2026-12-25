@@ -133,6 +133,12 @@ pub(crate) fn each<E: KernelItem, O: KernelItem, R: Outcome<O>, const N: usize>(
 /// A rare form for `each_usual` that no block takes, for a function with no rare form.
 pub(crate) fn none<E, O>() -> (impl Fn(E) -> bool, impl Fn(E) -> O) { (|_| false, |_| unreachable!("`none` accepts no item")) }
 
+/// Writes `form` of each item of `b` into `o`. As arguments, `b` and `o` tell the compiler that they don't overlap. Written out in `blocks`' loop, incremental builds check that for each block, and keep a scalar copy of the loop beside the vector one.
+#[inline(always)]
+fn block<E: Copy, O, const BLOCK: usize>(b: &[E; BLOCK], o: &mut [MaybeUninit<O>; BLOCK], form: &impl Fn(E) -> O) {
+    for k in 0..BLOCK { o[k].write(form(b[k])); }
+}
+
 /// Writes a form of each item of `xs` into `out`, a block of `BLOCK` items at a time, and gives whether `mixed` said `true` for every block it wrote. `uniform` tests a whole block and gives whether every item of it takes `first`'s form, then whether every item takes `second`'s. A block that neither covers, and the last part block, goes to `mixed`. A test for each block keeps rare items, such as a function's special values, out of the loop over a uniform block. Each caller's test suits its forms: `each_usual` folds two tests over the items, and `erfc` folds a minimum and a maximum of their magnitudes.
 #[inline(always)]
 pub(crate) fn blocks<E: Copy, O, const BLOCK: usize>(
@@ -143,7 +149,7 @@ pub(crate) fn blocks<E: Copy, O, const BLOCK: usize>(
     let mut ok = true;
     for (b, o) in blocks.iter().zip(slots.as_chunks_mut::<BLOCK>().0) {
         let (one, two) = uniform(b);
-        if one { for k in 0..BLOCK { o[k].write(first(b[k])); } } else if two { for k in 0..BLOCK { o[k].write(second(b[k])); } } else { ok &= mixed(b, o) }
+        if one { block(b, o, &first) } else if two { block(b, o, &second) } else { ok &= mixed(b, o) }
     }
     ok & mixed(rest, last)
 }

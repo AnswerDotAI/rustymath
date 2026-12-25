@@ -319,8 +319,8 @@ fn cells_at_into<const L: usize, U: Unit>(out: &mut [U], items: &[U], base: usiz
 /// Replaces the item of `out` at each offset with the matching one of `items`, converted by `conv`, or with the only one when `items` holds one. A later offset wins. An out-of-range offset, including [`Steps::FILL`], writes nothing.
 #[inline]
 pub fn scatter<S: Copy, D>(out: &mut [D], offsets: &[usize], items: &[S], conv: impl Convert<S, D>) {
-    let items = Arg::of(items);
-    for (k, &o) in offsets.iter().enumerate() { if let Some(slot) = out.get_mut(o) { *slot = conv.one(items.nth(k)) } }
+    let mut put = |o: usize, x: S| { if let Some(slot) = out.get_mut(o) { *slot = conv.one(x) } };
+    match items { [x] => { for &o in offsets { put(o, *x) } } _ => { for (&o, &x) in offsets.iter().zip(items) { put(o, x) } } }
 }
 /// Replaces the items of `out` that `steps` reach from `base`, in the order that [`walk`] reads them, with the matching ones of `items`, converted by `conv`, or with the only one when `items` holds one. `items` holds one item for each position the steps reach, or one item. A fill position writes nothing. A conversion other than [`Same`] converts a block of items at a time, whole rows of the first axis up to about `CHUNK` items, then writes that block while it's still in cache. Where `D` has a fixed-width loop that converts from `S` ([`Item::cells_from`]), short cells along a stride convert as they write instead, with no separate pass. The walk's fixed-width loops then move items as [`Unit`]s, so they compile once for each size of item, whatever the types and conversion. Rows longer than `RUN` write along a slice each. Short cells write through one table of their offsets, as [`walk`] reads them. Cells that a table of starts picks, each reaching items a stride apart, as columns' do, must be disjoint or identical. They write in blocks of 8 cells, row by row, so each block's writes share the lines they touch, as [`walk`]'s reads do. A later identical cell wins. Other steps write in [`walk`]'s order.
 pub fn scatter_walk<S: Item, D: Item>(out: &mut [D], items: &[S], base: usize, steps: &[Steps], conv: impl Convert<S, D>) {
@@ -437,26 +437,37 @@ fn scatter_axis<T: Item>(out: &mut [T], items: &[T], base: usize, axis: &Steps, 
 fn row<T: Copy>(out: &mut [T], items: &[T], k: usize) {
     match items { [x] => out.fill(*x), _ => { let items = &items[k..][..out.len()]; for i in 0..items.len() { out[i] = items[i] } } }
 }
-/// Where a scatter writes: at flat offsets, or at the positions that `steps` reach from `base`, in the order [`walk`] reads them. A [`Steps::FILL`] offset, or a fill position, writes nothing. A walk writes without listing its positions.
+/// Where a scatter writes: at flat offsets, at the positions that `steps` reach from `base`, in the order [`walk`] reads them, or at the positions along one axis of `size` items that `values` name, as [`Table::indices`] reads them. A [`Steps::FILL`] offset, or a fill position, writes nothing. A walk writes without listing its positions.
 #[derive(Clone, Copy)]
-pub enum Writes<'a> { Offsets(&'a [usize]), Walk { base: usize, steps: &'a [Steps] } }
+pub enum Writes<'a> { Offsets(&'a [usize]), Walk { base: usize, steps: &'a [Steps] }, Indices { values: View<'a>, size: usize } }
 
 impl<'a> Writes<'a> {
     /// The number of writes, fills included.
-    pub fn len(&self) -> usize { match *self { Self::Offsets(offsets) => offsets.len(), Self::Walk { steps, .. } => Steps::count(steps) } }
+    pub fn len(&self) -> usize {
+        match *self { Self::Offsets(offsets) => offsets.len(), Self::Walk { steps, .. } => Steps::count(steps), Self::Indices { values, .. } => values.len() }
+    }
     /// Whether there are no writes.
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     /// The writes' flat offsets, listing a walk's positions (`Steps::combined`).
     pub fn listed(&self) -> Cow<'a, [usize]> {
-        match *self { Self::Offsets(offsets) => Cow::Borrowed(offsets), Self::Walk { base, steps } => Cow::Owned(Steps::combined(base, steps)) }
+        match *self {
+            Self::Offsets(offsets) => Cow::Borrowed(offsets),
+            Self::Walk { base, steps } => Cow::Owned(Steps::combined(base, steps)),
+            Self::Indices { .. } => {
+                let mut offsets = Vec::with_capacity(self.len());
+                self.runs_while(&mut |_, run| { offsets.extend_from_slice(run); true });
+                Cow::Owned(offsets)
+            }
+        }
     }
     /// Calls `each(k, run)` with runs of the writes' flat offsets, in order, where `k` is the place among the writes of the run's first, until `each` gives `false`, and gives whether it went through every run. A fill gives [`Steps::FILL`]. Listed offsets are one run. A table of index values converts its own runs, as [`Table::chunks`] gives them. Other walks gather whole innermost axes into runs of about `TABLE_CHUNK` offsets (`Steps::reached`), so no walk is listed whole. `each` is a trait object, so the walk compiles once, and each caller's loop over a run once.
     pub fn runs_while(&self, each: &mut dyn FnMut(usize, &[usize]) -> bool) -> bool {
         match *self {
             Self::Offsets(offsets) => each(0, offsets),
             Self::Walk { base: 0, steps: [Steps::Table(t)] } => t.runs_while(each),
+            Self::Indices { values, size } => converted(values, 0, values.len(), size, 1, each),
             Self::Walk { base, steps } => {
-                let (mut run, mut k) = (Vec::with_capacity(TABLE_CHUNK), 0);
+                let (mut run, mut k) = (Vec::with_capacity(self.len().min(TABLE_CHUNK)), 0);
                 let ok = Steps::reached(&mut run, base, steps, &mut |run| {
                     run.len() < TABLE_CHUNK || {
                         let ok = each(k, run);
@@ -473,30 +484,29 @@ impl<'a> Writes<'a> {
     pub fn only_fills(&self) -> bool { self.runs_while(&mut |_, run| run.iter().all(|&o| o == Steps::FILL)) }
     /// Replaces the item of `out` at each write with the matching item of `items`, converted by `conv`, or with its only item, through [`scatter`] or [`scatter_walk`]. A later write wins.
     pub fn write<S: Item, D: Item>(self, out: &mut [D], items: &[S], conv: impl Convert<S, D>) {
-        match self { Self::Offsets(offsets) => scatter(out, offsets, items, conv), Self::Walk { base, steps } => scatter_walk(out, items, base, steps, conv) }
-    }
-    /// Combines the matching item of `values`, or its only item, into the item of `out` at each write by `f`, in order, as `out[o] = f(out[o], y).0`. An out-of-range position writes nothing; a place that repeats combines again. With addition, this is the transpose of a gather that reads a position more than once. It gives the last failure that `f` reports.
-    pub fn combine<D: Copy, S: Copy, E: Copy>(self, out: &mut [D], values: Arg<'_, S>, f: impl Fn(D, S) -> (D, Option<E>)) -> Option<E> {
-        let mut failed = None;
-        self.runs_while(&mut |k, run| {
-            failed = combine_run(out, run, values.part(k, run.len()), &f).or(failed);
-            true
-        });
-        failed
+        match self { Self::Walk { base, steps } => scatter_walk(out, items, base, steps, conv), _ => scatter(out, &self.listed(), items, conv) }
     }
 }
 
-/// [`Writes::combine`] over one run of offsets, with its values. As an argument, `out` tells the compiler that its writes leave what `f` reads unchanged: the loop then reads `f`'s settings once, not at every write.
-fn combine_run<D: Copy, S: Copy, E: Copy>(out: &mut [D], run: &[usize], values: Arg<'_, S>, f: &impl Fn(D, S) -> (D, Option<E>)) -> Option<E> {
-    let mut failed = None;
-    for (j, &o) in run.iter().enumerate() {
-        if let Some(slot) = out.get_mut(o) {
-            let (r, e) = f(*slot, values.nth(j));
-            *slot = r;
-            failed = e.or(failed)
+/// Combines the matching item of `values`, or its only item, into `out` at each of `offsets` by `f`, in order: write `j` into item `j % COLUMNS` of target `o`, as `out[o][j % COLUMNS] = f(out[o][j % COLUMNS], y).0`. With one column, a place that repeats combines again, and with addition this is the transpose of a gather that reads a position more than once. More columns give each target that many partial results, which the caller merges. An out-of-range offset, a [`Steps::FILL`] included, writes nothing. It gives the last failure that `f` reports.
+pub fn combine<const COLUMNS: usize, D: Copy, S: Copy, E: Copy>(
+    out: &mut [[D; COLUMNS]], offsets: &[usize], values: Arg<'_, S>, f: impl Fn(D, S) -> (D, Option<E>)) -> Option<E> {
+    // As an argument, `out` tells the compiler that its writes leave what `f` reads unchanged: the loop then reads `f`'s settings once, not at every write.
+    fn each<const COLUMNS: usize, D: Copy, S, E>(
+        out: &mut [[D; COLUMNS]], offsets: &[usize], values: impl Iterator<Item = S>, f: &impl Fn(D, S) -> (D, Option<E>)) -> Option<E> {
+        let mut failed = None;
+        for (j, (&o, y)) in offsets.iter().zip(values).enumerate() {
+            if let Some(target) = out.get_mut(o) {
+                let slot = &mut target[j % COLUMNS];
+                let (r, e) = f(*slot, y);
+                *slot = r;
+                failed = e.or(failed)
+            }
         }
+        failed
     }
-    failed
+    // Choosing between one value and many outside the loop keeps a test and a bounds check out of every write.
+    match values { Arg::One(y) => each(out, offsets, std::iter::repeat_n(y, offsets.len()), &f), Arg::Many(ys) => each(out, offsets, ys.iter().copied(), &f) }
 }
 
 /// Whether `xs` is 0, 1, 2 and so on: offsets that read a source in order, or an axis order that a transpose leaves unchanged.
@@ -531,7 +541,7 @@ pub trait IndexSource: Send + Sync {
 }
 impl IndexSource for crate::buffer::Buffer { fn view(&self) -> View<'_> { self.view() } }
 
-/// A value that names a position along an axis: a Boolean or an integer. A float index value names the whole number it equals within the comparison tolerance, which [`crate::structure::float_position`] reads before any table holds it.
+/// A value that names a position along an axis: a Boolean or an integer. A float index value names the whole number it equals within the comparison tolerance, which [`crate::structure::index_table`] works out before any table holds it.
 pub trait IndexValue: Copy {
     /// The position the value names, where a negative one counts back from the end.
     fn position(self) -> i64;
@@ -572,10 +582,10 @@ impl std::fmt::Debug for Positions {
     }
 }
 
-/// The most offsets that [`Table::chunks`] converts from index values at a time, into a buffer on the stack.
-const TABLE_CHUNK: usize = 256;
+/// The most offsets that [`Table::chunks`] converts from index values at a time. The offsets and as many 8-byte items take half of a 32 KB L1 cache.
+const TABLE_CHUNK: usize = 1024;
 
-/// `$body` on the index values `$view`, as a slice `$x` of Booleans or integers. Float index values become positions before they reach a table ([`crate::structure::index_table`]).
+/// `$body` on the index values `$view`, as a slice `$x` of Booleans or integers. Float index values become integers or positions before they reach a table ([`crate::structure::index_table`]).
 macro_rules! with_index_values {
     ($view:expr, |$x:ident| $body:expr) => {
         match $view {
@@ -675,7 +685,7 @@ impl Table {
         true
     }
     /// This table as one stride, where it reads index values that [`structure::index_table`](crate::structure::index_table) found evenly spaced. `None` for any other table.
-    fn stride(&self) -> Option<Steps> {
+    pub(crate) fn stride(&self) -> Option<Steps> {
         let Positions::Indices { scale, even: Some((first, step)), .. } = self.all else { return None };
         Some(Steps::Stride { start: first.wrapping_add_signed(step * self.start as isize) * scale, len: self.len, step: step * scale as isize })
     }
@@ -716,27 +726,15 @@ impl Table {
         };
         match first { Some(first) => { Steps::settle(&mut into[at..], first); true } None => { into.truncate(at); false } }
     }
-    /// This table as one `Padded` or `Rotated` entry (`Steps::padded`), where its offsets are positions one apart along an axis of `size` items with `stride`, read past the axis's ends by one edge mode. Positions that count back from the end read as the wrap mode does. `None` for any other table. In every mode, each position differs from the one before it by 1, 0, -1 or `1 - size`. A check of two such pairs rejects most other tables. Positions inside the axis step up by one in every mode. The first two offsets one position apart therefore give the first position. One pass checks the stretch inside the axis. The offsets past its ends choose the mode.
+    /// This table as one `Padded` or `Rotated` entry (`Steps::padded`), where its offsets are positions one apart along an axis of `size` items with `stride`, read past the axis's ends by one edge mode. Positions that count back from the end read as the wrap mode does. `None` for any other table, and where more than one position in 64 lies past an end. Such lists read as fast as tables, and checking each position past an end costs several times what reading it does. Positions inside the axis step up by one in every mode, so the two middle positions reject most other tables and give the first position. One pass then checks the stretch inside the axis, and the offsets past its ends choose the mode.
     pub(crate) fn edged(&self, size: usize, stride: usize) -> Option<Steps> {
         if self.len < 2 || size < 2 || stride == 0 { return None; }
-        let (n, step) = (self.len, stride as i128);
-        let follows = |j: usize| match (self.get(j - 1), self.get(j)) {
-            (Some(a), Some(b)) => [step, 0, -step, (1 - size as i128) * step].contains(&(b as i128 - a as i128)), _ => true
-        };
-        if !follows(n - 1) || !follows(n / 2) { return None; }
-        let (mut previous, mut start) = (Steps::FILL, None);
-        self.runs_while(&mut |j0, run| {
-            for (r, &o) in run.iter().enumerate() {
-                if o != Steps::FILL && previous != Steps::FILL && o == previous + stride {
-                    start = Some((previous / stride) as i128 + 1 - (j0 + r) as i128);
-                    return false;
-                }
-                previous = o;
-            }
-            true
-        });
-        let start = start?;
+        let (n, mid) = (self.len, self.len / 2);
+        let at = self.get(mid)?;
+        if at != self.get(mid - 1)? + stride { return None; }
+        let start = (at / stride) as i128 - mid as i128;
         let (before, lo, middle) = padded_parts(start, n, size);
+        if (n - middle) * 64 > n { return None; }
         if !self.slice(before, middle).runs_while(&mut |j0, run| {
             run.first().is_none_or(|&o| o == (lo + j0) * stride)
                 && run.iter().zip(run.get(1..).unwrap_or_default()).fold(true, |all, (&a, &b)| all & (b.wrapping_sub(a) == stride))
@@ -785,10 +783,10 @@ impl Eq for Table {}
 /// Position `j` of the index values `view` along an axis of `size` positions.
 fn index_at(view: View<'_>, j: usize, size: usize) -> usize { with_index_values!(view, |x| crate::structure::counted_back(x[j].position(), size)) }
 
-/// Calls `each` with runs of the `len` positions from `start` that the index values `view` give along an axis of `size` positions, each multiplied by `scale`, and converted into a buffer on the stack. It stops where `each` gives `false`, and gives whether it went through every run.
+/// Calls `each` with runs of the `len` positions from `start` that the index values `view` give along an axis of `size` positions, each multiplied by `scale`, and converted into a buffer of at most `TABLE_CHUNK` offsets. It stops where `each` gives `false`, and gives whether it went through every run.
 fn converted(view: View<'_>, start: usize, len: usize, size: usize, scale: usize, each: &mut dyn FnMut(usize, &[usize]) -> bool) -> bool {
     fn runs<I: IndexValue>(values: &[I], size: usize, scale: usize, each: &mut dyn FnMut(usize, &[usize]) -> bool) -> bool {
-        let mut run = [0; TABLE_CHUNK];
+        let mut run = vec![0; values.len().min(TABLE_CHUNK)];
         values.chunks(TABLE_CHUNK).enumerate().all(|(c, chunk)| {
             // AArch64 has no vector multiply of 64-bit lanes, so the usual scale of 1 takes a loop without one, which vectorises, as `write_offsets` does.
             if scale == 1 { for (o, &i) in run.iter_mut().zip(chunk) { *o = crate::structure::counted_back(i.position(), size); } }
@@ -801,7 +799,7 @@ fn converted(view: View<'_>, start: usize, len: usize, size: usize, scale: usize
 
 impl Steps {
     fn merged(outer: &Self, inner: &Self) -> Option<Self> {
-        let (Self::Stride { start: a, len: m, step: so }, Self::Stride { start: b, len: n, step: si }) = (outer.even()?, inner.even()?) else { return None };
+        let (&Self::Stride { start: a, len: m, step: so }, &Self::Stride { start: b, len: n, step: si }) = (outer, inner) else { return None };
         (so == si.checked_mul(n as isize)?).then_some(Self::Stride { start: a + b, len: m * n, step: si })
     }
 }
@@ -911,31 +909,51 @@ impl Steps {
         Self::reached(&mut out, base, steps, &mut |_| true);
         out
     }
-    /// Appends to `out` the offset of every position that `steps` reach from `base`, in the order that `walk` visits them, with [`Steps::FILL`] where a fill goes, and calls `flush(out)` after each `TABLE_CHUNK` positions of an innermost axis and at the end of the axis. It stops where `flush` gives `false`, and gives whether it went through every position. [`Steps::combined`] lists every offset this way, and [`Writes::runs_while`] reads them in runs.
+    /// Appends to `out` the offset of every position that `steps` reach from `base`, in the order that `walk` visits them, with [`Steps::FILL`] where a fill goes, and calls `flush(out)` after each `TABLE_CHUNK` positions or so and at the end. It stops where `flush` gives `false`, and gives whether it went through every position. [`Steps::combined`] lists every offset this way, and [`Writes::runs_while`] reads them in runs.
     fn reached<B: std::borrow::Borrow<Self>>(out: &mut Vec<usize>, base: usize, steps: &[B], flush: &mut dyn FnMut(&mut Vec<usize>) -> bool) -> bool {
-        let Some((axis, rest)) = steps.split_first() else { out.push(base); return flush(out); };
+        let Some((axis, outer)) = steps.split_last() else { out.push(base); return flush(out); };
         let axis = axis.borrow();
-        if !rest.is_empty() {
-            let mut ok = true;
-            axis.for_each(|_, o| {
-                if ok { ok = Self::reached(out, if base == Self::FILL { base } else { o.map_or(Self::FILL, |o| base + o) }, rest, flush) }
-            });
-            return ok;
-        }
-        match axis {
-            _ if base == Self::FILL => out.extend(std::iter::repeat_n(Self::FILL, axis.len())),
-            Self::Table(table) => unsafe { crate::slice::appended(out, table.len(), |slots| table.write_offsets(base, slots)) },
-            _ => {
-                let len = axis.len();
-                for r0 in (0..len).step_by(TABLE_CHUNK) {
-                    let r1 = len.min(r0 + TABLE_CHUNK);
-                    match *axis {
-                        Self::Stride { start, step, .. } => out.extend((r0..r1).map(|r| base + start.wrapping_add_signed(step * r as isize))),
-                        _ => out.extend((r0..r1).map(|r| axis.get(r).map_or(Self::FILL, |o| base + o))),
+        if outer.is_empty() { return axis.reached_from(out, base, flush); }
+        let (mut starts, mut row) = (Vec::new(), Vec::new());
+        // One flush covers several short rows, each the offsets of the first moved to its own start.
+        let rows = (axis.len() < TABLE_CHUNK).then(|| {
+            axis.reached_from(&mut row, 0, &mut |_| true);
+            TABLE_CHUNK.div_ceil(row.len().max(1))
+        });
+        Self::reached(&mut starts, base, outer, &mut |starts| {
+            let ok = match rows {
+                None => starts.iter().all(|&start| axis.reached_from(out, start, flush)),
+                Some(rows) => starts.chunks(rows).all(|starts| {
+                    out.reserve(starts.len() * row.len());
+                    for &start in starts { out.extend(row.iter().map(|&o| if start == Self::FILL || o == Self::FILL { Self::FILL } else { start + o })); }
+                    flush(out)
+                }),
+            };
+            starts.clear();
+            ok
+        })
+    }
+    /// [`Steps::reached`] for this axis alone from `base`, where a `base` of [`Steps::FILL`] gives only fills.
+    fn reached_from(&self, out: &mut Vec<usize>, base: usize, flush: &mut dyn FnMut(&mut Vec<usize>) -> bool) -> bool {
+        let len = self.len();
+        for r0 in (0..len).step_by(TABLE_CHUNK) {
+            let n = TABLE_CHUNK.min(len - r0);
+            match self {
+                _ if base == Self::FILL => out.extend(std::iter::repeat_n(Self::FILL, n)),
+                // SAFETY: `write_offsets` writes each of the slice's offsets.
+                Self::Table(table) => unsafe { crate::slice::appended(out, n, |slots| table.slice(r0, n).write_offsets(base, slots)) },
+                _ => {
+                    for piece in self.pieces(r0, n) {
+                        // SAFETY: `for_each` gives each position of the piece once.
+                        unsafe {
+                            crate::slice::appended(out, piece.len(), |slots| {
+                                piece.for_each(|r, o| { slots[r].write(o.map_or(Self::FILL, |o| base + o)); })
+                            })
+                        }
                     }
-                    if r1 < len && !flush(out) { return false; }
                 }
             }
+            if r0 + n < len && !flush(out) { return false; }
         }
         flush(out)
     }
@@ -952,8 +970,6 @@ impl Steps {
                 kept.push(Cow::Owned(merged));
             }
         }
-        let innermost = kept.last().and_then(|s| if matches!(**s, Self::Table(_)) { s.even() } else { None });
-        if let (Some(stride), Some(last)) = (innermost, kept.last_mut()) { *last = Cow::Owned(stride); }
         (base, kept)
     }
     /// `outer` and `inner` as a transpose, which the tiled `transposed` copy reads: `outer` reads adjacent items and `inner` steps by more than 1. Their combined start, `outer`'s length, `inner`'s length and `inner`'s stride.
@@ -962,14 +978,13 @@ impl Steps {
             (&Self::Stride { start: a, len: m, step: 1 }, &Self::Stride { start: b, len: n, step }) if step > 1 => Some((a + b, m, n, step as usize)), _ => None
         }
     }
-    /// The box whose first axis is `piece`, a run of positions along an axis, and whose other axes are `rest`, already simplified, as `simplify` would give it: its base, first axis and other axes. A piece of one position moves its offset into the base, a piece that steps over whole runs of `rest`'s first axis merges with it, and an evenly stepping table with no axes after it becomes a stride. It allocates nothing, so a range's walk cuts its boxes cheaply.
+    /// The box whose first axis is `piece`, a run of positions along an axis, and whose other axes are `rest`, already simplified, as `simplify` would give it: its base, first axis and other axes. A piece of one position moves its offset into the base, and a piece that steps over whole runs of `rest`'s first axis merges with it. It allocates nothing, so a range's walk cuts its boxes cheaply.
     fn boxed<'a>(base: usize, piece: Cow<'a, Self>, rest: &'a [Cow<'a, Self>]) -> (usize, Cow<'a, Self>, &'a [Cow<'a, Self>]) {
         let (base, piece, rest) = match (piece.len() == 1).then(|| piece.get(0)).flatten().zip(rest.split_first()) {
             Some((o, (first, after))) => (base + o, first.clone(), after), None => (base, piece, rest)
         };
         match rest.split_first().and_then(|(inner, after)| Some((Self::merged(&piece, inner)?, after))) {
-            Some((merged, after)) => (base, Cow::Owned(merged), after),
-            None if rest.is_empty() && matches!(*piece, Self::Table(_)) => (base, piece.even().map_or(piece, Cow::Owned), rest), None => (base, piece, rest)
+            Some((merged, after)) => (base, Cow::Owned(merged), after), None => (base, piece, rest)
         }
     }
     /// Sets the starts of `strides`, one `Stride` for each axis of a walk whose first offset is `first`, so that each stride's own offsets stay at or above 0, as every entry's must: an axis after the first that steps down starts at its far end, and the first axis takes the rest of `first`.
@@ -982,20 +997,6 @@ impl Steps {
             }
         }
         if let Some(Self::Stride { start, .. }) = strides.first_mut() { *start = rest; }
-    }
-    /// This axis as one stride, or None when its offsets do not step evenly.
-    pub(crate) fn even(&self) -> Option<Self> {
-        match self {
-            Self::Stride { .. } => Some(self.clone()),
-            Self::Table(t) => {
-                let Some(offsets) = t.listed() else { return t.stride() };
-                let &[first, second, ..] = offsets else { return None };
-                let step = second.wrapping_sub(first) as isize;
-                (first != Self::FILL && offsets.windows(2).all(|p| p[1] != Self::FILL && p[1].wrapping_sub(p[0]) as isize == step)).then_some(Self::Stride {
-                    start: first, len: offsets.len(), step })
-            }
-            _ => None,
-        }
     }
     /// The offset that `steps`, one entry for each axis, outermost first, reach from `base` for item `i` of their frame, or `None` for a fill.
     #[inline]
@@ -1074,7 +1075,7 @@ impl Steps {
     pub fn fills(&self) -> bool { match self { Self::Padded { edge, .. } => *edge == Edge::Fill, Self::Table(t) => t.fills(), _ => false } }
     /// This entry's first offset and step, where it reads its whole axis as one regular run with no fill: a `Stride`, or a `Rotated` entry that doesn't rotate.
     pub fn affine(&self) -> Option<(usize, isize)> { match *self { Self::Stride { start, step, .. } => Some((start, step)), _ => None } }
-    /// Whether a walk through `tables` reads offsets 0, 1, 2 and so on, in order. A copy through such tables of a source with as many items as the walk reads is the source unchanged. Only `Stride` entries that start at 0 qualify, and tables whose offsets run 0, 1, 2 and so on at their axis's stride.
+    /// Whether a walk through `tables` reads offsets 0, 1, 2 and so on, in order. A copy through such tables of a source with as many items as the walk reads is the source unchanged. Only `Stride` entries that start at 0 qualify: a table of consecutive positions reads as one where a selection plans it (`Table::affine`).
     pub fn in_order(tables: &[Self]) -> bool {
         let mut stride = 1;
         tables.iter().rev().all(|s| match *s {
@@ -1083,24 +1084,8 @@ impl Steps {
                 stride *= len;
                 ordered
             }
-            Self::Table(ref t) => {
-                let (mut j, at) = (0, stride);
-                stride *= t.len();
-                t.all(|o| {
-                    let ordered = o == Some(j * at);
-                    j += 1;
-                    ordered
-                })
-            }
             _ => false,
         })
-    }
-    /// Whether this entry repeats an offset or gives a fill. Applying an element-wise function to the items it reads, in place of reading the function's results, would then compute an item more than once, or apply the function to a fill.
-    pub fn spreads(&self) -> bool {
-        match *self {
-            Self::Stride { len, step, .. } => step == 0 && len > 1, Self::Padded { .. } => true, Self::Rotated { .. } => false,
-            _ => { let mut seen = crate::hashing::HashSet::default(); !self.offsets().all(|o| o.is_some_and(|o| seen.insert(o))) }
-        }
     }
     /// `tables`, a walk's entries for a result of `shape`, as one entry for each axis of `shape`, with the offset of each entry of one item moved into the base. Neighbouring entries that step as one axis merge first (`simplify`), so that one axis of `shape` can read several of them, as a view that merges axes does. An entry over several axes splits into one `Stride` for each. `None` where an entry that isn't a `Stride` covers several axes, or where one axis of `shape` reads entries that don't merge.
     pub fn per_axis(tables: &[Self], shape: &[usize]) -> Option<(usize, Vec<Self>)> {
@@ -1190,12 +1175,6 @@ impl Steps {
         }
         for (a, p) in crate::layout::coordinates(at, shape) { if walks[a] == 0 { base += inner[a].get(p)?; } }
         Some((base, steps))
-    }
-    /// Whether two of `outer`'s entries walk one axis of `shape`, as overlapping windows do. Applying an element-wise function to the items they read, in place of reading its results, would then compute each item once for every window that holds it.
-    pub fn rereads(outer: &[Self], shape: &[usize]) -> bool {
-        let Some(walk) = Walk::new(outer, &outer.iter().map(Self::len).collect::<Vec<_>>(), shape) else { return false };
-        let mut walked = vec![false; shape.len()];
-        walk.along.iter().flatten().any(|&a| std::mem::replace(&mut walked[a], true))
     }
     /// This entry's positions along an axis whose stride is `unit`, read through `r`, taking `r0` of the offset that `r` gives position 0 (`through`), in its own start or in `base`. `None` where neither this entry nor `r` is a table and the two don't combine into one regular entry.
     fn read_through(&self, unit: usize, r: &Self, first: bool, r0: usize, base: &mut usize) -> Option<Self> {

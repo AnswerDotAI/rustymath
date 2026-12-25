@@ -16,7 +16,7 @@ impl Kind {
         let limit = o.number(F::narrow(if o.width() == FloatWidth::F64 { 8388608.0 } else { 1048576.0 }));
         o.and(o.less(limit, a), o.less(a, o.number(F::infinity())))
     }
-    pub(crate) fn routine(self) -> Repair {
+    pub(crate) const fn routine(self) -> Repair {
         match self {
             Self::Sin => Repair { single: sin_single, double: sin_double }, Self::Cos => Repair { single: cos_single, double: cos_double },
             Self::Tan => Repair { single: tan_single, double: tan_double }

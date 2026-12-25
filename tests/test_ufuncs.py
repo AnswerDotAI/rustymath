@@ -94,6 +94,7 @@ def test_characters():
     assert t(rm.less(3, 'ab')) == [True, True] and t(rm.minimum('ab', 3)) == [3, 3] and t(rm.equal(97, 'a')) == [False]
     assert t(rm.add('ab', 1)) == ['b', 'c'] and t(rm.add(1, 'ab')) == ['b', 'c'] and t(rm.subtract('bc', 'ab')) == [1, 1]
     assert t(rm.add('ab', [1., 2.])) == ['b', 'd']
+    assert rm.max(rm.array('abca')) == 'c' and t(rm.sliding(rm.minimum, rm.array('bca'), 2)) == ['b', 'a'] and rm.max(rm.array('a')[:0]) == '\0'
     for bad in [lambda: rm.add('ab', 'ab'), lambda: rm.add('a', 1.5), lambda: rm.subtract(1, 'a'),
                 lambda: rm.at(rm.add, rm.array('ab'), [0], 1.5)]:
         with pytest.raises(ValueError): bad()

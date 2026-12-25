@@ -192,8 +192,9 @@ pub fn counts_into<K: Key>(x: &[K], min: i64, counts: &mut [usize]) {
     let n = counts.len();
     let at = move |k: &K| k.key().wrapping_sub(min) as usize;
     if n <= 4 {
-        for (g, count) in counts.iter_mut().enumerate().skip(1) { *count = K::from_key(min + g as i64).map_or(0, |v| count_eq(x, v)); }
-        counts[0] = x.len() - counts[1..].iter().sum::<usize>();
+        let Some((first, others)) = counts.split_first_mut() else { return };
+        for (g, count) in others.iter_mut().enumerate() { *count = K::from_key(min + 1 + g as i64).map_or(0, |v| count_eq(x, v)); }
+        *first = x.len() - others.iter().sum::<usize>();
         return;
     }
     if n >= 64 { for k in x { counts[at(k)] += 1 } return; }
@@ -204,61 +205,26 @@ pub fn counts_into<K: Key>(x: &[K], min: i64, counts: &mut [usize]) {
     for (g, count) in counts.iter_mut().enumerate() { *count = (0..4).map(|p| parts[p * n + g]).sum() }
 }
 
-/// The classes that `classes` gives, numbered from 0 in order of their first positions, with the number of items in each.
+/// The classes that `classes` gives, numbered from 0 in order of their first positions.
 #[derive(Clone, Debug)]
 pub struct Numbered {
     /// The first position of each class, in ascending order.
     pub firsts: Vec<usize>,
     /// Each item's class number, at the narrowest width that holds every class number (`Width::below`).
     pub numbers: IntBuf,
-    /// The number of items in each class.
-    pub counts: Vec<usize>,
 }
 
 impl Numbered {
-    /// The classes with the positions of each (`Grouped`), from one pass over the class numbers.
-    pub fn grouped(self) -> Grouped {
-        let Numbered { firsts, numbers, .. } = self;
-        with_ints!(numbers.view(), |numbers| grouped_classes(numbers, firsts, class))
-    }
-}
-
-/// Each item's class number below `count`, at any integer width: classes that a fold totals, or a scan runs, each on its own (`Grouping`).
-#[derive(Clone, Copy, Debug)]
-pub struct ClassNumbers<'a, N> {
-    /// The number of classes.
-    pub count: usize,
-    /// Each item's class number.
-    pub numbers: &'a [N],
-}
-
-impl<N: Key> ClassNumbers<'_, N> {
-    /// The number of items in each class.
-    pub fn counts(self) -> Vec<usize> {
-        let mut counts = vec![0; self.count];
-        counts_into(self.numbers, 0, &mut counts);
+    /// The number of items in each class, from one pass over the class numbers (`counts_into`).
+    pub fn counts(&self) -> Vec<usize> {
+        let mut counts = vec![0; self.firsts.len()];
+        with_ints!(self.numbers.view(), |numbers| counts_into(numbers, 0, &mut counts));
         counts
     }
-
-    /// [`Grouping::fold`] with `PARTS` totals for each class, each taking the items at one position modulo `PARTS`. A constant `PARTS` of 1 leaves one total for each class and no merge.
-    #[inline]
-    fn folded<T: Copy, R: crate::reduce::Reduction<T>, const PARTS: usize>(self, data: &[T]) -> (Vec<R::Total>, bool) {
-        let (mut totals, mut fits) = (vec![R::identity(); self.count * PARTS], true);
-        for (k, (&c, &x)) in self.numbers.iter().zip(data).enumerate() {
-            let i = class(c) * PARTS + k % PARTS;
-            let ok;
-            (totals[i], ok) = R::checked(totals[i], x);
-            fits &= ok;
-        }
-        if PARTS == 1 { return (totals, fits); }
-        let merged = totals.chunks_exact(PARTS).map(|t| {
-            t[1..].iter().fold(t[0], |a, &b| {
-                let (m, ok) = R::merge(a, b);
-                fits &= ok;
-                m
-            })
-        }).collect();
-        (merged, fits)
+    /// The classes with the positions of each (`Grouped`), from one pass over the class numbers.
+    pub fn grouped(self) -> Grouped {
+        let Numbered { firsts, numbers } = self;
+        with_ints!(numbers.view(), |numbers| grouped_classes(numbers, firsts, class))
     }
 }
 
@@ -266,65 +232,7 @@ impl<N: Key> ClassNumbers<'_, N> {
 #[inline]
 fn class<N: Key>(k: N) -> usize { k.key() as usize }
 
-/// A grouping of a vector's items that a fold totals, or a scan runs, each on its own: classes by number (`ClassNumbers`), or ranges of positions (`Ranges`), as a segmented array's items are ranges of its leaf.
-pub trait Grouping {
-    /// The number of groups.
-    fn len(&self) -> usize;
-    /// Folds each group of `data` by `R`, and whether every fold fits.
-    fn fold<T: Copy, R: crate::reduce::Reduction<T>>(&self, data: &[T]) -> (Vec<R::Total>, bool);
-    /// Scans each group of `data` by `R`: every item's running total within its group, the groups one after another in group order, each in its items' order, and whether every total fits.
-    fn scan<T: Copy, R: crate::reduce::Reduction<T>>(&self, data: &[T]) -> (Vec<R::Total>, bool);
-}
-
-impl<N: Key> Grouping for ClassNumbers<'_, N> {
-    fn len(&self) -> usize { self.count }
-    /// Each class's fold from `R`'s exact identity. With few classes, a class's items lie close together, and each step of its total waits on the last through memory. So with at most `R::SPLIT` classes, each class folds into four totals, one for each position modulo 4, which the end merges in turn. A float sum then adds its items in another order.
-    #[inline]
-    fn fold<T: Copy, R: crate::reduce::Reduction<T>>(&self, data: &[T]) -> (Vec<R::Total>, bool) {
-        if self.count <= R::SPLIT { self.folded::<T, R, 4>(data) } else { self.folded::<T, R, 1>(data) }
-    }
-    fn scan<T: Copy, R: crate::reduce::Reduction<T>>(&self, data: &[T]) -> (Vec<R::Total>, bool) {
-        let mut at = crate::layout::exclusive_sums(self.counts());
-        let (mut running, mut totals, mut fits) = (vec![R::identity(); self.count], vec![R::identity(); data.len()], true);
-        for (&k, &x) in self.numbers.iter().zip(data) {
-            let k = class(k);
-            let (t, ok) = R::checked(running[k], x);
-            fits &= ok;
-            (running[k], totals[at[k]]) = (t, t);
-            at[k] += 1;
-        }
-        (totals, fits)
-    }
-}
-
-/// One range of positions for each group, in any order, as each one's start and length: a segmented array's vector items as their entries in its leaf. Each range folds by `Reduction::slice` and scans by `Reduction::scan`. An empty range folds to `R::unit()`.
-#[derive(Clone, Copy, Debug)]
-pub struct Ranges<'a> {
-    /// Where each range starts.
-    pub starts: &'a [usize],
-    /// How many positions each range holds.
-    pub lens: &'a [usize],
-}
-
-impl Grouping for Ranges<'_> {
-    fn len(&self) -> usize { self.starts.len() }
-    fn fold<T: Copy, R: crate::reduce::Reduction<T>>(&self, data: &[T]) -> (Vec<R::Total>, bool) {
-        let mut fits = true;
-        let totals = self.starts.iter().zip(self.lens).map(|(&s, &n)| {
-            let (t, ok) = R::slice(&data[s..s + n]);
-            fits &= ok;
-            t
-        }).collect();
-        (totals, fits)
-    }
-    fn scan<T: Copy, R: crate::reduce::Reduction<T>>(&self, data: &[T]) -> (Vec<R::Total>, bool) {
-        let mut totals = Vec::with_capacity(self.lens.iter().sum());
-        let fits = self.starts.iter().zip(self.lens).fold(true, |fits, (&s, &n)| R::scan(&data[s..s + n], None, &mut totals) & fits);
-        (totals, fits)
-    }
-}
-
-/// Numbers the classes in `classes`, which gives each item the first position of its class, as `classes` and `tolerant::classes` do, and counts each class.
+/// Numbers the classes in `classes`, which gives each item the first position of its class, as `classes` and `tolerant::classes` do.
 pub fn numbered(classes: &[u32]) -> Numbered {
     let (mut number, mut firsts) = (vec![0u32; classes.len()], Vec::new());
     for (i, &c) in classes.iter().enumerate() {
@@ -333,13 +241,8 @@ pub fn numbered(classes: &[u32]) -> Numbered {
             firsts.push(i);
         }
     }
-    let mut counts = vec![0; firsts.len()];
-    let numbers = with_width!(Width::below(firsts.len()), T => int_buf(classes.iter().map(|&c| {
-        let k = number[c as usize];
-        counts[k as usize] += 1;
-        num_traits::AsPrimitive::<T>::as_(k)
-    }).collect::<Vec<T>>()));
-    Numbered { firsts, numbers, counts }
+    let numbers = with_width!(Width::below(firsts.len()), T => int_buf(classes.iter().map(|&c| num_traits::AsPrimitive::<T>::as_(number[c as usize])).collect::<Vec<T>>()));
+    Numbered { firsts, numbers }
 }
 
 /// `items` as an integer buffer.
@@ -413,7 +316,7 @@ pub fn view_find(pattern: View<'_>, pattern_shape: &[usize], target: View<'_>, s
 /// The number of items in each class of `x`, in order of the classes' first positions, as `numbered` counts them. Keys that span a table take `counts`, then a pass for first positions that stops once it has found every key `x` holds, with nothing written for each item.
 #[inline(never)]
 pub fn class_counts<K: Key>(x: &[K]) -> Vec<usize> {
-    let Some((min, counts)) = counts(x) else { return numbered(&classes(x)).counts };
+    let Some((min, counts)) = counts(x) else { return numbered(&classes(x)).counts() };
     let mut first = vec![u32::MAX; counts.len()];
     first_positions(x, min, &mut first, Some(counts.iter().filter(|&&c| c > 0).count())).into_iter().map(|f| counts[x[f].key().wrapping_sub(min) as usize])
         .collect()
@@ -653,7 +556,7 @@ pub fn grouped_keys<K: Key>(x: &[K]) -> Option<Grouped> {
     else { grouped_classes(x, firsts, move |k| table[k.key().wrapping_sub(min) as usize] as usize) })
 }
 
-/// The classes of `x` as [`Numbered`] gives them, numbered as `grouped_keys` numbers them, or `None` when its keys span too many values for a table. A fold of each class reads these numbers in one pass, where each class's positions would take a pass to build and a gather to read. A pass that numbers each key as it first meets it, in place of `numbered_table`, measured slower: it stores to a table entry for every item, and repeated keys then wait on those stores. Each class's count comes from one count of the class numbers (`ClassNumbers::counts`).
+/// The classes of `x` as [`Numbered`] gives them, numbered as `grouped_keys` numbers them, or `None` when its keys span too many values for a table. A fold of each class reads these numbers in one pass, where each class's positions would take a pass to build and a gather to read. A pass that numbers each key as it first meets it, in place of `numbered_table`, measured slower: it stores to a table entry for every item, and repeated keys then wait on those stores.
 #[inline(never)]
 pub fn numbered_keys<K: Key>(x: &[K]) -> Option<Numbered> {
     let (min, table, firsts) = numbered_table(x)?;
@@ -668,8 +571,7 @@ pub fn numbered_keys<K: Key>(x: &[K]) -> Option<Numbered> {
         }
         int_buf(numbers)
     });
-    let counts = with_ints!(numbers.view(), |numbers| ClassNumbers { count: firsts.len(), numbers }.counts());
-    Some(Numbered { firsts, numbers, counts })
+    Some(Numbered { firsts, numbers })
 }
 
 /// The positions of `items` grouped by the group that `group` gives each item, keeping their order within each group, with the number in each of the `n` groups. `grouped` is the version for groups given as numbers.
@@ -1036,7 +938,7 @@ pub fn view_firsts(x: View<'_>, t: Tolerance) -> Option<Result<Vec<bool>, Error>
 /// The size of each class of `x`, in order of first position, as [`view_classes`] matches them. Booleans, integers and characters that span a table count from it, as [`class_counts`] does. `None` for complex numbers.
 pub fn view_class_counts(x: View<'_>, t: Tolerance) -> Option<Result<Vec<usize>, Error>> {
     if let Some(counts) = keys_of!(x, |x| class_counts(x)) { return Some(Ok(counts)); }
-    Some(view_classes(x, t)?.map(|classes| numbered(&classes).counts))
+    Some(view_classes(x, t)?.map(|classes| numbered(&classes).counts()))
 }
 
 /// The classes of `x`, as [`view_classes`] matches them, numbered in order of first position, with the positions of each. Booleans, integers and characters that span a table group straight from it, as [`grouped_keys`] does. `None` for complex numbers.

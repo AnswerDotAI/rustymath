@@ -3,8 +3,9 @@
 rustflags = ["-Zshare-generics=yes"]
 
 # x86-64 builds need a CPU with AVX2 (x86-64-v3). The kernels rely on its rounding and wider vector instructions.
+# With the microcode fix for the JCC erratum, Intel CPUs from Skylake to Cascade Lake run a loop up to 40% slower where a jump touches a 32-byte boundary, so LLVM pads such jumps. Every x86-64 build carries the padding, release wheels included.
 [target.'cfg(target_arch = "x86_64")']
-rustflags = ["-C", "target-cpu=x86-64-v3"]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "llvm-args=-x86-branches-within-32B-boundaries"]
 
 [env]
 RUSTC_BOOTSTRAP = "1"

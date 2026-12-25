@@ -5,7 +5,7 @@ from typing import NamedTuple
 from . import _core
 from ._core import Array, index, isin, sort, argsort, partition, argpartition, argmin, argmax, median, quantile
 from ._core import find, lexsort, searchsorted, bincount, counts, group_indices
-from ._naming import _named
+from ._naming import _binary_function, _named
 
 class Unique(NamedTuple):
     values: Array
@@ -14,6 +14,15 @@ class Unique(NamedTuple):
     counts: Array
 
 unique = _named(lambda ar: Unique(*_core.unique(ar)), 'unique', _core.unique.__doc__)
+
+def fold_groups(
+    f, # Native binary function with a reduction, such as `add`, `multiply`, `maximum` or `minimum`
+    values, # The items to fold, flattened
+    groups, # Each item's group, an integer from 0, such as `unique` gives as `numbers`
+    n=None, # The number of groups, by default one more than the greatest group
+):
+    "The fold by `f` of the `values` in each group. An empty group gives the fold of no items, as `sum` or `max` does: 0 for `add`, and the dtype's least value or -inf for `maximum`"
+    return _core._fold_groups(_binary_function(f), values, groups, n)
 
 def bins(boundaries, values):
     "The number of ascending `boundaries` at or below each value, as `searchsorted(..., side='right')` gives it"

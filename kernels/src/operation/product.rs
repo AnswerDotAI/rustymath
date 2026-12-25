@@ -37,9 +37,14 @@ pub(super) fn product_for<K: crate::facts::Formula<N>, const N: usize>(
     object: &K, mut variant: crate::domain::Variant, fold: Option<crate::reduce::Reduce>, boolean_inputs: bool, wanted: Option<DType>, settings: Settings
 ) -> Option<NativeProduct> {
     if wanted == Some(DType::Boolean) && !boolean_inputs { return None; }
+    let truth = if boolean_inputs { object.truth_table() } else { None };
+    // `and` multiplies Booleans, so a sum over it counts pairs as the integer matrix product does.
+    if variant.dtype == DType::Boolean && fold == Some(crate::reduce::Reduce::Sum) && truth == crate::facts::Formula::<2>::truth_table(&crate::Multiply) {
+        return native(crate::linalg::Product::PlusTimes, crate::domain::Variant { dtype: DType::Integer(Width::I64), wrapping: false, ..variant });
+    }
     if matches!(wanted, Some(DType::Boolean | DType::Float(FloatWidth::F16))) { variant.dtype = wanted.unwrap(); }
     if !variant.wrapping && matches!(variant.dtype, DType::Integer(_)) { variant.dtype = DType::Integer(Width::I64); }
-    let pair = product_pair::<K>(fold?, if boolean_inputs { object.truth_table() } else { None }, variant.dtype == DType::Boolean)?;
+    let pair = product_pair::<K>(fold?, truth, variant.dtype == DType::Boolean)?;
     if wanted.is_some() && pair.compares_exactly() && !variant.dtype.is_integral() && settings.tolerance.value() != 0.0 { return None; }
     native(pair, variant)
 }
@@ -87,7 +92,7 @@ products! {
         PlusNotEqual: [(crate::tolerant::NotEqual, Sum)] at [i16, i32, i64, f32, f64];
     }
     booleans {
-        OrAnd: [(crate::Multiply, Sum), (crate::BitAnd, Max), (crate::BitAnd, Or), (crate::Multiply, Max)];
+        OrAnd: [(crate::BitAnd, Max), (crate::BitAnd, Or)];
         AndOr: [(crate::BitOr, Min), (crate::BitOr, And)];
     }
 }
