@@ -103,7 +103,17 @@ pub(super) trait MapFormula<const N: usize>: crate::facts::Formula<N> {
                 inputs, range, variant.checked, judge.checked, output, |x| Into::<i64>::into(value(x)) != 0,
                 |x, r| verdict(self, judge, &ops, x, I::low(i64::from(r))));
         }
-        map_values::<I, I, N>(inputs, range, variant.checked, judge.checked, output, value, |x, r| verdict(self, judge, &ops, x, r))
+        if !judge.checked { return map_values::<I, I, N>(inputs, range, variant.checked, false, output, value, |_, _| None); }
+        // Unlike some float bodies, integer ones vectorize in a loop that also judges each result, so one pass does both. It judges under the strictest variant, a constant: testing `judge`'s fields for each item takes as long as the arithmetic. A failure is an error only if it's one under `judge`.
+        let strict = crate::domain::Variant::checked(I::DTYPE);
+        map_blocks::<I, I, N>(inputs, range, variant.checked, output, &|args, n, out| {
+            if crate::slice::mapped(&args, n, out, #[inline(always)] |x| {
+                let r = value(x);
+                (r, verdict(self, strict, &ops, x, r).is_none())
+            }) { return Ok(()); }
+            let results = unsafe { crate::slice::written(&mut out[..n]) };
+            results.iter().enumerate().find_map(|(i, &r)| verdict(self, judge, &ops, std::array::from_fn(|j| args[j].nth(i)), r)).map_or(Ok(()), Err)
+        })
     }
 
     fn map_complex<F>(

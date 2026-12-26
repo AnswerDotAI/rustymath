@@ -562,22 +562,16 @@ fn speed() {
     }
     let retime =
         |slow: &[Row]| -> Vec<Row> { measured(&units, &complex_units).1.into_iter().filter(|row| slow.iter().any(|s| (s.0, s.1) == (row.0, row.1))).collect() };
-    let mut slow: Vec<Row> = costed.iter().copied().filter(over).collect();
-    if calibrating {
-        slow = timing::retried(slow, |slow, pause| {
-            for row in &slow { writeln!(stderr, "{}: over, timed again after {pause} s", line(row)).unwrap(); }
-            retime(&slow).into_iter().inspect(|row| writeln!(stderr, "{}", line(row)).unwrap()).filter(over).collect()
-        });
-    } else if !slow.is_empty() {
-        drop(lock);
-        if let Some(_quiet) = timing::try_exclusive().unwrap() {
-            timing::warm();
-            for row in &slow { writeln!(stderr, "{}: over, timed again with the timing lock held exclusively", line(row)).unwrap(); }
-            slow = retime(&slow).into_iter().inspect(|row| writeln!(stderr, "{}", line(row)).unwrap()).filter(over).collect();
-        } else {
-            for row in slow.drain(..) { writeln!(stderr, "{}: unconfirmed, because builds or tests hold the timing lock", line(&row)).unwrap(); }
+    let _lock = calibrating.then_some(lock);
+    let slow = timing::retried(costed.iter().copied().filter(over).collect(), |slow: Vec<Row>, pause| {
+        let quiet = if calibrating { None } else { timing::try_exclusive().unwrap() };
+        if !calibrating && quiet.is_none() {
+            for row in &slow { writeln!(stderr, "{}: unconfirmed, because builds or tests hold the timing lock", line(row)).unwrap(); }
+            return Vec::new();
         }
-    }
+        for row in &slow { writeln!(stderr, "{}: over, timed again after {pause} s", line(row)).unwrap(); }
+        retime(&slow).into_iter().inspect(|row| writeln!(stderr, "{}", line(row)).unwrap()).filter(over).collect()
+    });
     if checks {
         failures.extend(slow.iter().map(line));
         failures.append(&mut counted_over);

@@ -247,17 +247,26 @@ pub(crate) fn pairs_into<X: Copy, Y: Copy, B>(x: Arg<'_, X>, y: Arg<'_, Y>, n: u
     triples_into(Arg::One(()), x, y, n, out, #[inline(always)] |(), a, b| f(a, b))
 }
 
-/// [`pairs_into`] for three arguments, which `mapped` runs for a function object of three arguments.
+/// [`pairs_into`] for three arguments, which `mapped` runs for a function object of three arguments. Failures gather as bits in an integer as wide as a result, as a vector comparison gives them. Gathered in a byte, they stop some integer loops from vectorizing, such as `Negate`'s at 16 and 32 bits.
 #[inline]
 pub(crate) fn triples_into<X: Copy, Y: Copy, Z: Copy, B>(
     x: Arg<'_, X>, y: Arg<'_, Y>, z: Arg<'_, Z>, n: usize, out: &mut [MaybeUninit<B>], f: impl Fn(X, Y, Z) -> (B, bool)) -> bool {
-    let (out, mut ok) = (&mut out[..n], true);
-    each_triple!(x, y, z, n, |i, a, b, c| {
-        let (r, good) = f(a, b, c);
-        out[i].write(r);
-        ok &= good;
-    });
-    ok
+    let out = &mut out[..n];
+    macro_rules! gathered {
+        ($bits:ty) => {{
+            let mut bad: $bits = 0;
+            each_triple!(x, y, z, n, |i, a, b, c| {
+                let (r, good) = f(a, b, c);
+                out[i].write(r);
+                bad |= <$bits>::from(!good);
+            });
+            bad == 0
+        }};
+    }
+    if const { size_of::<B>() == 2 } { gathered!(u16) }
+    else if const { size_of::<B>() == 4 } { gathered!(u32) }
+    else if const { size_of::<B>() == 8 } { gathered!(u64) }
+    else { gathered!(u8) }
 }
 
 /// Whether `valid` holds for every result in `out` with the items of `x` that gave it, paired as [`mapped`] pairs them. These loops only judge: a loop that also computes each result stops vectorizing for some bodies, such as `Ln`'s. Failures gather as bits, with no branch.

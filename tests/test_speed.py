@@ -1,6 +1,6 @@
 "How fast rustymath's Python API runs. Each case in `speed_python.txt` is timed as `speed.rs` times the Rust slice forms, and checked against its budget and against any instruction count that the file records for this machine's column. `RUSTYMATH_COSTS` asks for a calibration run, as `speed.rs` describes."
 import gc, os, sys, time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import numpy as np, rustymath as rm
 
@@ -51,22 +51,26 @@ def attempt(case, namespace, units, timing):
     return timing.line(section, code, copies, '-' if budget is None else str(budget), best / N, footprint, (per_item, None)), copies, per_item
 
 def retimed(over, namespace, units, timing):
-    "Retry cases over budget after each of `timing.pauses`, warming before each retry, and return those still over. Print each failure before its retry and each new measurement."
+    "Retry cases over budget after each of `timing.pauses`, warming before each retry, and return those still over. An ordinary run holds the lock exclusively for each retry alone, never while it pauses, and returns none, marked `unconfirmed`, where something else holds it then. Print each failure before its retry and each new measurement."
     for pause in timing.pauses:
         if not over: break
-        for _, line in over: print(f'{line}: over, timed again after {pause:g} s', file=sys.stderr)
         time.sleep(pause)
         timing.warm()
+        if (quiet := nullcontext() if CALIBRATING else rm.try_timing()) is None:
+            for _, line in over: print(f'{line}: unconfirmed, because builds or tests hold the timing lock', file=sys.stderr)
+            return []
+        for _, line in over: print(f'{line}: over, timed again after {pause:g} s', file=sys.stderr)
         again = []
-        for case, _ in over:
-            line, copies, _ = attempt(case, namespace, units, timing)
-            print(line, file=sys.stderr)
-            if case[2].over(copies): again.append((case, line))
+        with held(quiet):
+            for case, _ in over:
+                line, copies, _ = attempt(case, namespace, units, timing)
+                print(line, file=sys.stderr)
+                if case[2].over(copies): again.append((case, line))
         over = again
     return over
 
 def test_speed(capsys):
-    "Every case costs no more than its budget, and retires no more instructions than its recorded count allows, on the CPU that the budgets were set for (`timing.checks_budgets`). On any other CPU, it prints every cost, then each case still over, marked `over`, and fails on none. An ordinary run holds the timing lock shared, on one thread, beside builds and other tests. It retries each case over its budget after each of `timing.pauses` if it can hold the lock exclusively at once, and otherwise marks the case `unconfirmed` and doesn't fail it. A calibration run, which `RUSTYMATH_COSTS` asks for, holds the lock exclusively, prints every cost and times each case over its budget again after each of `timing.pauses`. Each case whose gap's hold has outlived the gap is printed, marked `stale`, and each whose instructions fall below its record divided by the margin is marked `fewer instructions`."
+    "Every case costs no more than its budget, and retires no more instructions than its recorded count allows, on the CPU that the budgets were set for (`timing.checks_budgets`). On any other CPU, it prints every cost, then each case still over, marked `over`, and fails on none. An ordinary run holds the timing lock shared, on one thread, beside builds and other tests. After each of `timing.pauses`, it holds the lock exclusively to time its cases over budget again, and marks them `unconfirmed` and doesn't fail them where it can't at once. A calibration run, which `RUSTYMATH_COSTS` asks for, holds the lock exclusively, prints every cost and times each case over its budget again after each of `timing.pauses`. Each case whose gap's hold has outlived the gap is printed, marked `stale`, and each whose instructions fall below its record divided by the margin is marked `fewer instructions`."
     timing = rm.timing(shared=not CALIBRATING)
     namespace, cases = arrays(), timing.budgets(Path(__file__).with_name('speed_python.txt').read_text())
     show, failures = not timing.checks_budgets or CALIBRATING, []
@@ -85,14 +89,7 @@ def test_speed(capsys):
                 elif instructions * timing.count_margin < record.value: print(f'{line}: fewer instructions than the {record.value} recorded', file=sys.stderr)
             over = [(case, line) for case, line, copies, _ in measured if case[2] is not None and case[2].over(copies)]
             if CALIBRATING: over = retimed(over, namespace, units, timing)
-        if over and not CALIBRATING:
-            if (quiet := rm.try_timing()) is None:
-                for _, line in over: print(f'{line}: unconfirmed, because builds or tests hold the timing lock', file=sys.stderr)
-                over = []
-            else:
-                with held(quiet):
-                    for _, line in over: print(f'{line}: over, timed again with the timing lock held exclusively', file=sys.stderr)
-                    over = retimed(over, namespace, units, timing)
+        if not CALIBRATING: over = retimed(over, namespace, units, timing)
         failures += [line for _, line in over]
         if timing.checks_budgets: assert not failures, '\n'.join(failures)
         for line in failures: print(f'{line}: over', file=sys.stderr)

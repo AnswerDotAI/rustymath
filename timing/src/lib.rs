@@ -485,7 +485,7 @@ pub fn budgeted(text: &str, column: Option<usize>) -> Result<Vec<(Listed<'_>, Op
     }).collect()
 }
 
-/// The pauses, in seconds, before each retry in `retried`, which speed tests' calibration runs make. All of a case's runs together take a fraction of a millisecond, and one disturbance on a shared machine can last that long. The last pause waits out a neighbour's longer burst: in basedpl's `Test` run 62 on CI's runner, cases over their budgets ran slower at each of the first two retries.
+/// The pauses, in seconds, before each retry in [`retried`]. All of a case's runs together take a fraction of a millisecond, and one disturbance on a shared machine can last that long. The last pause waits out a neighbour's longer burst: in basedpl's `Test` run 62 on CI's runner, cases over their budgets ran slower at each of the first two retries.
 pub const RETRY_PAUSES: [f64; 3] = [0.1, 1.0, 10.0];
 
 /// Keeps the calling thread busy for 0.1 s by reading the clock, so that a timing after a pause runs at the core's full speed. An idle core runs slower until it has been busy for a while. A timing's `RUNS` calls of a small case finish within microseconds, before the core speeds up: on the development Mac, cases of 65,536 items that cost 0.74-0.84 copies cost 2.28-3.06 straight after a 10 s pause (30 October 2026). [`retried`] calls it after each pause, and the Python and browser speed tests call it after theirs.
@@ -505,7 +505,7 @@ pub const BUDGET_CPU: Option<&str> = match NATIVE_COLUMN {
 /// Whether this machine's speed tests fail on a case still over its budget after the retries: only where [`cpu`] is [`BUDGET_CPU`]. On any other CPU they print every cost, then each case still over its budget, marked `over`, and fail on none.
 pub fn checks_budgets() -> bool { BUDGET_CPU.is_some_and(|c| cpu() == Some(c)) }
 
-/// The failures of a timing test that still fail after every retry. After each pause in `RETRY_PAUSES`, and [`warm`] after it, `retime` gets the failures and the pause, times them again, prints the retry and gives those that still fail. A speed test's calibration run calls it after timing every case. An ordinary run times its failures once more under [`try_exclusive`] instead.
+/// The failures of a timing test that still fail after every retry. After each pause in `RETRY_PAUSES`, and [`warm`] after it, `retime` gets the failures and the pause, times them again, prints the retry and gives those that still fail. A speed test calls it after timing every case. A calibration run holds the lock exclusively throughout. An ordinary run's `retime` takes it with [`try_exclusive`], so nothing waits for the lock during a pause, and gives no failures where something else holds it.
 pub fn retried<T>(mut failures: Vec<T>, mut retime: impl FnMut(Vec<T>, f64) -> Vec<T>) -> Vec<T> {
     for pause in RETRY_PAUSES {
         if failures.is_empty() { break; }
@@ -551,7 +551,7 @@ mod lock {
     /// Takes the timing lock shared, for a build or a test run. It waits behind any timing that holds `GATE` or the lock, for up to 5 minutes, then fails. A nested shared hold acquired by the same thread reuses its file.
     pub fn shared() -> io::Result<Hold> { hold_at(LOCK, true) }
 
-    /// Takes the timing lock exclusively if no build, test run or other timing holds it or waits for it, or gives `None` at once, without waiting. Otherwise it is as [`exclusive`]. A speed test's ordinary run uses it to confirm a case over its budget on a quiet machine. It must drop its shared hold first, since a hold can't change mode.
+    /// Takes the timing lock exclusively if no build, test run or other timing holds it or waits for it, or gives `None` at once, without waiting. Otherwise it is as [`exclusive`]. A speed test's ordinary run uses it for each retry of its cases over budget. It must drop its shared hold first, since a hold can't change mode.
     pub fn try_exclusive() -> io::Result<Option<Hold>> {
         match held_at(LOCK, false, false) { Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None), held => held.map(Some) }
     }
