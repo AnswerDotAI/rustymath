@@ -1,4 +1,5 @@
 use super::*;
+use crate::slice::listed;
 
 /// The widest window that [`sliding`] folds directly, with one pass over each block of a lane for each of the window's rows. Wider windows take van Herk-Gil-Werman.
 pub const DIRECT: usize = 8;
@@ -154,20 +155,24 @@ pub fn picks<T: Copy + PartialEq + Send + Sync, R: Reduction<T, Total = T>>(data
     let [outer, len, inner] = shape;
     match of {
         Picks::Windows(width) => {
-            let pairs: Vec<(T, usize)> = data.iter().enumerate().map(|(k, &x)| (x, k / inner.max(1) % len.max(1))).collect();
-            sliding::<(T, usize), Pick<R>>(&pairs, shape, width).0.into_iter().map(|(_, row)| row).collect()
+            let pairs = listed(data.len(), |k| (data[k], k / inner.max(1) % len.max(1)));
+            let folds = sliding::<(T, usize), Pick<R>>(&pairs, shape, width).0;
+            listed(folds.len(), |k| folds[k].1)
         }
         // A lane's pick is its first item that, folded alone, gives the lane's fold. Along a lane of consecutive items, a vectorized search finds it after the fold.
-        Picks::Lanes if inner == 1 => along::<T, R>(data, shape).0.into_iter().enumerate().map(|(o, total)| {
-            let row = first_where(&data[o * len..][..len], |x| R::one(x).0 == total);
-            if row == len { 0 } else { row }
-        }).collect(),
+        Picks::Lanes if inner == 1 => {
+            let totals = along::<T, R>(data, shape).0;
+            listed(totals.len(), |o| {
+                let row = first_where(&data[o * len..][..len], |x| R::one(x).0 == totals[o]);
+                if row == len { 0 } else { row }
+            })
+        }
         // Lanes across an axis fold in one pass in memory order, and each lane's pick steps through `moved`.
         Picks::Lanes => {
             let mut rows = vec![0; outer * inner];
             if len > 0 && inner > 0 {
                 for (block, lanes) in data.chunks_exact(len * inner).zip(rows.chunks_exact_mut(inner)) {
-                    let mut totals: Vec<T> = block[..inner].iter().map(|&x| R::one(x).0).collect();
+                    let mut totals = listed(inner, |i| R::one(block[i]).0);
                     for (k, items) in block.chunks_exact(inner).enumerate().skip(1) {
                         for ((row, total), &x) in lanes.iter_mut().zip(&mut totals).zip(items) {
                             let next = R::merge(*total, R::one(x).0).0;

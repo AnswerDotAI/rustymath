@@ -129,7 +129,12 @@ pub(crate) fn selected<D: Copy>(d: &mut [MaybeUninit<D>], k: usize, mask: u8, it
 /// Appends the items of `items` at `indices`, each converted by `f`. Each index is in `-n..n` for `n` items, and a negative index counts back from the end.
 #[inline]
 pub fn take<S: Copy, D, I: IndexValue>(out: &mut Vec<D>, items: &[S], indices: &[I], f: impl Fn(S) -> D) {
-    out.extend(indices.iter().map(move |&i| f(items[crate::structure::counted_back(i.position(), items.len())])));
+    let at = |i: I| f(items[crate::structure::counted_back(i.position(), items.len())]);
+    unsafe {
+        crate::slice::appended(out, indices.len(), |slots| {
+            for (slot, &i) in slots.iter_mut().zip(indices) { slot.write(at(i)); }
+        })
+    }
 }
 
 /// Writes `items`, or its only item where it holds one, into `out` at `indices`, in order, as [`take`] reads them. Each index is in `-n..n` for `n` places, and a negative index counts back from the end.
@@ -324,6 +329,7 @@ pub fn scatter<S: Copy, D>(out: &mut [D], offsets: &[usize], items: &[S], conv: 
 }
 /// Replaces the items of `out` that `steps` reach from `base`, in the order that [`walk`] reads them, with the matching ones of `items`, converted by `conv`, or with the only one when `items` holds one. `items` holds one item for each position the steps reach, or one item. A fill position writes nothing. A conversion other than [`Same`] converts a block of items at a time, whole rows of the first axis up to about `CHUNK` items, then writes that block while it's still in cache. Where `D` has a fixed-width loop that converts from `S` ([`Item::cells_from`]), short cells along a stride convert as they write instead, with no separate pass. The walk's fixed-width loops then move items as [`Unit`]s, so they compile once for each size of item, whatever the types and conversion. Rows longer than `RUN` write along a slice each. Short cells write through one table of their offsets, as [`walk`] reads them. Cells that a table of starts picks, each reaching items a stride apart, as columns' do, must be disjoint or identical. They write in blocks of 8 cells, row by row, so each block's writes share the lines they touch, as [`walk`]'s reads do. A later identical cell wins. Other steps write in [`walk`]'s order.
 pub fn scatter_walk<S: Item, D: Item>(out: &mut [D], items: &[S], base: usize, steps: &[Steps], conv: impl Convert<S, D>) {
+    if Steps::count(steps) == 0 { return; }
     let (base, steps) = Steps::simplify(base, steps);
     if let Some(items) = conv.borrowed(items) { return scatter_into(out, items, base, &steps, 0); }
     if let [x] = *items { return scatter_into(out, &[conv.one(x)], base, &steps, 0); }
@@ -349,7 +355,7 @@ pub fn scatter_walk<S: Item, D: Item>(out: &mut [D], items: &[S], base: usize, s
     }
 }
 
-/// [`scatter_walk`]'s walk after `Steps::simplify`, writing from item `k` on.
+/// [`scatter_walk`]'s walk after `Steps::simplify`, writing from item `k` on. The box holds at least one item.
 fn scatter_into<T: Item>(out: &mut [T], items: &[T], base: usize, steps: &[Cow<Steps>], k: usize) {
     match steps.split_first() { Some((axis, rest)) => scatter_axis(out, items, base, axis, rest, k), None => out[base] = nth(items, k) }
 }
@@ -391,7 +397,6 @@ fn scatter_axis<T: Item>(out: &mut [T], items: &[T], base: usize, axis: &Steps, 
     }
     if !rest.is_empty() {
         let width = Steps::count(rest);
-        if width == 0 { return; }
         return axis.for_each(|r, o| { if let Some(o) = o { scatter_into(out, items, base + o, rest, k + r * width) } });
     }
     match *axis {
@@ -1414,9 +1419,10 @@ pub(crate) fn walk_plan<S: Item, D>(out: &mut Vec<D>, s: &[S], base: usize, plan
 /// The fewest items from which a walk with [`Same`] splits across threads, unless this thread's calls run serially. A shorter walk runs on its calling thread.
 const SPLIT: usize = 1 << 16;
 
-/// Runs `walk` over items `0..n`, giving it a range of them and a buffer of source items to append them to. Where `conv` keeps items as they are, the one range is all `n` items and the buffer is `out`. From [`SPLIT`] items, those ranges split across threads instead, in whole `CHUNK`s, as [`parallel::extended`](crate::parallel::extended) splits its calls. Each thread walks its ranges a `CHUNK` at a time into a buffer of its own, which it copies into its part of `out`. Otherwise each range holds `CHUNK` items, which `conv` converts onto `out` while they're still in cache.
+/// Runs `walk` over items `0..n`, giving it a range of them and a buffer of source items to append them to. Where `conv` keeps items as they are, the one range is all `n` items and the buffer is `out`. From [`SPLIT`] items, those ranges split across threads instead, in whole `CHUNK`s, as [`parallel::extended`](crate::parallel::extended) splits its calls. Each thread walks its ranges a `CHUNK` at a time into a buffer of its own, which it copies into its part of `out`. Otherwise each range holds `CHUNK` items, which `conv` converts onto `out` while they're still in cache. It runs `walk` only where there are items, so no walk below it needs a case for a box with none.
 fn walked<S: Item, D, C: Convert<S, D>>(out: &mut Vec<D>, conv: &C, n: usize, walk: impl Fn(&mut Vec<S>, usize, usize) + Sync) {
     use crate::slice::CHUNK;
+    if n == 0 { return; }
     match conv.same(out) {
         Some(out) if n >= SPLIT && !crate::parallel::serial() => {
             crate::parallel::extended(out, n, CHUNK, &|range, slots| {
@@ -1444,7 +1450,6 @@ fn walked<S: Item, D, C: Convert<S, D>>(out: &mut Vec<D>, conv: &C, n: usize, wa
 
 /// `walk_plan`'s walk of items `from..from + n` over `steps` after `Steps::simplify`: a partial row at each end recurses into the next axis, and the whole rows between them walk as one box, which `Steps::boxed` cuts without allocating. A range therefore costs about its share of one whole walk.
 fn range_into<T: Item>(d: &mut Vec<T>, s: &[T], fill: T, base: usize, steps: &[Cow<Steps>], from: usize, n: usize) {
-    if n == 0 { return; }
     let Some((axis, rest)) = steps.split_first() else { return d.push(s[base]) };
     let width = Steps::count(rest);
     let row = |d: &mut Vec<T>, j: usize, at: usize, m: usize| match axis.get(j) {

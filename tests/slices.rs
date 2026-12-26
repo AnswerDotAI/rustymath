@@ -1114,6 +1114,14 @@ mod gather {
         let mut empty = vec![1i64; 4];
         scatter_walk(&mut empty, &[], 0, &[along(0, 1), along(3, 1)], |x| x);
         assert_eq!(empty, [1; 4]);
+        // An array with no items reads and writes nothing, whatever loop its axes would take.
+        for shape in (0..27).map(|i| [i / 9, i / 3 % 3, i % 3].map(|k| [0, 1, 17][k])).filter(|shape| shape.contains(&0)) {
+            for axes in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+                let steps = rustymath::structure::transpose_steps(&shape, &axes).unwrap();
+                assert!(read(&[], 0, &steps).is_empty());
+                scatter_walk(&mut [], &[], 0, &steps, |x: i64| x);
+            }
+        }
         assert_eq!((Steps::run(0, &cases[0].1, 3, 5), Steps::run(0, &cases[0].1, 18, 5)), (Some((3, 1)), Some((18, 1))));
         assert_eq!(Steps::run(0, &[along(30, 2), along(1, 0)], 3, 20), Some((6, 2)));
         for (base, steps) in &cases {

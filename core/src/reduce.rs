@@ -834,29 +834,21 @@ fn steps_of<T: Copy, R: Reduction<T>>(totals: &mut [R::Total], x: &[T]) -> bool 
     fits
 }
 
-/// Appends to `out` the fold of each column of the first one, two or three of `rows`, as far as the shorter goes, and gives whether every fold fits. One pass reads those rows, where a pass for each row would also read and write `out` again.
+/// Appends to `out` the fold of each column of `rows`, as far as the shortest goes, and gives whether every fold fits. One pass reads those rows, where a pass for each row would also read and write `out` again.
 #[inline(always)]
-fn started<T: Copy, R: Reduction<T>>(out: &mut Vec<R::Total>, rows: &[&[T]]) -> bool {
-    #[inline(always)]
-    fn step<T, R: Reduction<T>>((t, f): (R::Total, bool), x: T) -> (R::Total, bool) { let (u, g) = R::checked(t, x); (u, f & g) }
-    let mut fits = true;
-    match *rows {
-        [] => {}
-        [a] => out.extend(a.iter().map(|&x| {
-            let (t, f) = R::one(x);
-            fits &= f;
-            t
-        })),
-        [a, b] => out.extend(a.iter().zip(b).map(|(&x, &y)| {
-            let (t, f) = step::<T, R>(R::one(x), y);
-            fits &= f;
-            t
-        })),
-        [a, b, c, ..] => out.extend(a.iter().zip(b).zip(c).map(|((&x, &y), &z)| {
-            let (t, f) = step::<T, R>(step::<T, R>(R::one(x), y), z);
-            fits &= f;
-            t
-        })),
+fn started<T: Copy, R: Reduction<T>, const W: usize>(out: &mut Vec<R::Total>, rows: [&[T]; W]) -> bool {
+    let (mut n, mut fits) = (usize::MAX, true);
+    for row in &rows { n = n.min(row.len()) }
+    let rows = rows.map(|row| &row[..n]);
+    unsafe {
+        appended(out, n, |slots| {
+            for i in 0..n {
+                let (mut t, mut ok) = R::one(rows[0][i]);
+                for k in 1..W { let (u, f) = R::checked(t, rows[k][i]); (t, ok) = (u, ok & f) }
+                slots[i].write(t);
+                fits &= ok;
+            }
+        })
     }
     fits
 }
@@ -866,7 +858,7 @@ fn started<T: Copy, R: Reduction<T>>(out: &mut Vec<R::Total>, rows: &[&[T]]) -> 
 fn rows_folded<'a, T: Copy + 'a, R: Reduction<T>>(out: &mut Vec<R::Total>, width: usize, row: impl Fn(usize) -> &'a [T]) -> bool {
     let at = out.len();
     let mut fits = match width {
-        1 => started::<T, R>(out, &[row(0)]), 2 => started::<T, R>(out, &[row(0), row(1)]), _ => started::<T, R>(out, &[row(0), row(1), row(2)])
+        1 => started::<T, R, _>(out, [row(0)]), 2 => started::<T, R, _>(out, [row(0), row(1)]), _ => started::<T, R, _>(out, [row(0), row(1), row(2)])
     };
     for i in 3..width { fits &= steps_of::<T, R>(&mut out[at..], row(i)); }
     fits

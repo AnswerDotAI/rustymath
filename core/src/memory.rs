@@ -1,6 +1,6 @@
-//! The process's memory guard. A binary that registers [`Guard`] as its global allocator counts the bytes it holds in large allocations, of at least [`LARGE`] bytes each. The process's limit is half of physical memory, unless [`set_limit`] sets another. The guard refuses an allocation that would take its count past the limit. It writes one line to stderr naming the limit. Rust then aborts the process, before the machine runs out of memory. Before a function makes an array, [`generated_len`](crate::layout::generated_len) asks [`admit`], which gives a Limit error where the array would pass the limit. [`peak_held`] gives the most bytes that a call held at once, which the speed tests count in a case's footprint. On Linux, the guard also asks the kernel for transparent huge pages for each allocation of at least 4 MiB. The kernel gives them where `/sys/kernel/mm/transparent_hugepage/enabled` is `madvise` or `always`. Without huge pages, each 4 KB page of a new block pays a page fault on its first write. On some hosts those faults take several times as long as the elementwise work that fills the block. basedpl's `bpl`, Python extension, browser build, reference test and speed test register the guard, as do rustymath's Python extension and speed test. [`set_checks`] turns on test-only checks: of the size that each free of a large block passes, and, in basedpl's reference and speed tests, of [`held`] after each case. A binary that doesn't register it counts nothing. There, `admit` refuses only an array that alone would pass the limit.
+//! The process's memory guard. A binary that registers [`Guard`] as its global allocator counts the bytes it holds in large allocations, of at least [`LARGE`] bytes each. The process's limit is half of physical memory, unless [`set_limit`] sets another. The guard refuses an allocation that would take its count past the limit. It writes one line to stderr naming the limit. Rust then aborts the process, before the machine runs out of memory. Before a function makes an array, [`generated_len`](crate::layout::generated_len) asks [`admit`], which gives a Limit error where the array would pass the limit. [`peak_held`] gives the most bytes that a call held at once, which the speed tests count in a case's footprint. On Linux, the guard also asks the kernel for transparent huge pages for each allocation of at least 4 MiB. The kernel gives them where `/sys/kernel/mm/transparent_hugepage/enabled` is `madvise` or `always`. Without huge pages, each 4 KB page of a new block pays a page fault on its first write. On some hosts those faults take several times as long as the elementwise work that fills the block. The process's first large allocation also sets glibc to keep freed blocks of up to 32 MiB for later calls, because fresh pages can double the time of a call that makes temporary arrays. The setting covers the whole process, a host program's allocations included. A user's `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_` or `GLIBC_TUNABLES` turns it off. basedpl's `bpl`, Python extension, browser build, reference test and speed test register the guard, as do rustymath's Python extension and speed test. [`set_checks`] turns on test-only checks: of the size that each free of a large block passes, and, in basedpl's reference and speed tests, of [`held`] after each case. A binary that doesn't register it counts nothing. There, `admit` refuses only an array that alone would pass the limit.
 use crate::error::{Error, Kind};
-use std::{alloc::{GlobalAlloc, Layout, System}, any::TypeId, io::Write, ptr::null_mut, sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
+use std::{alloc::{GlobalAlloc, Layout, System}, any::TypeId, io::Write, ptr::null_mut, sync::{Once, atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}}};
 
 /// The smallest allocation that the guard counts, 64 KiB: an array of 65,536 bytes, or of 8,192 f64 items. A smaller one costs the guard one comparison.
 pub const LARGE: usize = 64 << 10;
@@ -65,6 +65,7 @@ impl<A: GlobalAlloc + 'static> Guard<A> {
 
     /// Counts `bytes` more, or refuses them where they would take `HELD` past the limit.
     fn reserve(&self, bytes: usize) -> bool {
+        KEEP.call_once(keep_freed);
         let limit = limit();
         let held = HELD.fetch_add(bytes, Relaxed).saturating_add(bytes);
         if held <= limit { PEAK.fetch_max(held, Relaxed); return true; }
@@ -135,6 +136,23 @@ unsafe impl<A: GlobalAlloc + 'static> GlobalAlloc for Guard<A> {
         else { unsafe { self.realloc_large(ptr, layout, new_size) } }
     }
 }
+
+/// Runs [`keep_freed`] at the process's first large allocation.
+static KEEP: Once = Once::new();
+
+/// Sets glibc to keep freed blocks of up to 32 MiB, and 64 MiB of free memory at the top of its heap, unless the user's environment sets its allocator. glibc's own adjustment ends at these values, once a process has freed a 32 MiB block. Until then, it can unmap or trim an array's buffer at each free.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn keep_freed() {
+    // SAFETY: `getenv` reads the environment and `mallopt` sets glibc's allocator. Neither allocates through the guard.
+    unsafe {
+        if [c"MALLOC_MMAP_THRESHOLD_", c"MALLOC_TRIM_THRESHOLD_", c"GLIBC_TUNABLES"].iter().any(|name| !libc::getenv(name.as_ptr()).is_null()) { return; }
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 32 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 << 20);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn keep_freed() {}
 
 /// The machine's physical memory in bytes, where the platform reports it.
 #[cfg(unix)]
