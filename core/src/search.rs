@@ -4,7 +4,7 @@
 use crate::hashing::{HashMap, HashMapExt, HashSet, HashSetExt};
 use crate::{
     Float, Native, agreement::Mapping, array::ArrayView, buffer::{Buffer, DType, Element, Floats, IntBuf, View, Width}, error::{Error, Kind}, interrupt::check,
-    layout::{Layout, count}, tolerant::{self, Tolerance}
+    layout::{Layout, count}, slice::listed, tolerant::{self, Tolerance}
 };
 use hashbrown::hash_map::Entry;
 use std::cmp::Ordering;
@@ -136,7 +136,7 @@ pub(crate) fn first<T: Copy>(x: &[T], hit: impl Fn(T) -> bool) -> Option<usize> 
 #[inline(never)]
 pub fn index_of<K: Key>(x: &[K], y: &[K]) -> Vec<u32> {
     let miss = x.len() as u32;
-    if y.len() <= SCANNED { return y.iter().map(|&n| first(x, |h| h == n).map_or(miss, |p| p as u32)).collect(); }
+    if y.len() <= SCANNED { return listed(y.len(), |i| first(x, |h| h == y[i]).map_or(miss, |p| p as u32)); }
     let Some((min, mut table)) = table(x, u32::MAX) else { return first_matches(x, y) };
     let first = write_first(x, min, &mut table, None, |_, _| ());
     // `move` keeps `min`, `first` and `miss` in registers. Captured by reference, they would load again for every item.
@@ -163,7 +163,7 @@ pub(crate) fn look_up<K: Copy + Sync>(found: &mut Vec<u32>, y: &[K], look: impl 
 pub fn classes<K: Key>(x: &[K]) -> Vec<u32> {
     let Some((min, mut table)) = table(x, u32::MAX) else { return first_classes(x, |n| n) };
     let first = write_first(x, min, &mut table, None, |_, _| ());
-    x.iter().map(move |&n| first[n.key().wrapping_sub(min) as usize]).collect()
+    listed(x.len(), move |i| first[x[i].key().wrapping_sub(min) as usize])
 }
 
 /// Whether each item is the first with its key. Narrow key ranges mark first positions in a table; wider keys use a hash set.
@@ -428,7 +428,7 @@ pub fn first_matches<K: Copy + Sync + Eq + Hash>(x: &[K], y: &[K]) -> Vec<u32> {
 /// The first position of each item's `key` in `x`, from one pass that records and reads each key together. Two items' keys are equal exactly when the items match.
 pub fn first_classes<T: Copy, K: Eq + Hash>(x: &[T], key: impl Fn(T) -> K) -> Vec<u32> {
     let mut first = HashMap::with_capacity(x.len());
-    x.iter().enumerate().map(|(i, &v)| *first.entry(key(v)).or_insert(i as u32)).collect()
+    listed(x.len(), |i| *first.entry(key(x[i])).or_insert(i as u32))
 }
 
 /// A cell compared exactly: an atom, which has no shape, or an array of compact Booleans, integers or characters, with its shape. Two cells are equal when their shapes and items are equal. Booleans and integers of any width compare as numbers, and characters only with characters. A hash leaves out the shape, which equality compares. Cells order as BPL grades them: an atom before an array, arrays by rank, then item by item with numbers before characters ([`crate::characters::order_of_kinds`]), then by length and shape.
@@ -496,7 +496,7 @@ impl PartialOrd for Exact<'_> { fn partial_cmp(&self, other: &Self) -> Option<Or
 /// Whether each item is the first with its key, from one hash insert per item.
 pub(crate) fn first_mask<T: Copy, K: Eq + Hash>(x: &[T], key: impl Fn(T) -> K) -> Vec<bool> {
     let mut seen = HashSet::with_capacity(x.len());
-    x.iter().map(|&v| seen.insert(key(v))).collect()
+    listed(x.len(), |i| seen.insert(key(x[i])))
 }
 
 /// The positions of `groups` in order of group, keeping their order within each group, with the number in each of the `n` groups.
@@ -1139,7 +1139,7 @@ pub fn view_lexgrade_along(columns: &[(View<'_>, usize, usize)], dims @ [outer, 
 fn order_column<T: Copy + Sync, K: RadixKey, O: Send>(
     x: &[T], n: usize, start: usize, step: usize, down: bool, key: impl Fn(T) -> K + Sync, convert: impl Fn(K) -> O + Sync) -> Vec<O> {
     let key = move |v| convert(if down { !key(v) } else { key(v) });
-    if step != 1 { return (0..n).map(|i| key(x[start + i * step])).collect(); }
+    if step != 1 { return listed(n, |i| key(x[start + i * step])); }
     let mut keys = Vec::with_capacity(n);
     crate::pairs(crate::Arg::Many(&x[start..start + n]), crate::Arg::One(()), n, &mut keys, move |v, ()| (key(v), true));
     keys
@@ -1378,7 +1378,7 @@ fn ranked<T: Copy + PartialOrd, const BACK: bool>(x: &[T], key: impl Fn(T) -> u6
     let at = |j: usize| if BACK { n - 1 - j } else { j };
     let place = |t: u32| (if BACK { !t } else { t }) as usize;
     let pair = |p: usize| (key(x[p]) ^ flip, if BACK { !(p as u32) } else { p as u32 });
-    let mut kept: Vec<(u64, u32)> = (0..m).map(|j| pair(at(j))).collect();
+    let mut kept = listed(if m * BLOCK < n { m } else { n }, |j| pair(at(j)));
     // The scan pays while blocks hold fewer than about one item of the run each.
     if m * BLOCK < n {
         // `m` kept items rank before any item read later whose key isn't below the key of `last`, the greatest kept pair. Comparing a block's values with `last`'s value vectorizes. The test passes every item whose key is below, and NaN.
@@ -1399,7 +1399,7 @@ fn ranked<T: Copy + PartialOrd, const BACK: bool>(x: &[T], key: impl Fn(T) -> u6
                     kept.push(p);
                     if kept.len() < room { continue; }
                     // Past the first few compactions, random input fills the room more slowly than one pair for each item read. Input that fills it faster runs against the order, as a descending run does. Such input keeps every remaining item for the selection below.
-                    if i - compacted < room && i >= 4 * room { kept.extend((i + 1..n).map(|i| pair(at(i)))); break 'scan; }
+                    if i - compacted < room && i >= 4 * room { for i in i + 1..n { kept.push(pair(at(i))) } break 'scan; }
                     kept.select_nth_unstable(m - 1);
                     kept.truncate(m);
                     last = kept[m - 1];
@@ -1408,13 +1408,13 @@ fn ranked<T: Copy + PartialOrd, const BACK: bool>(x: &[T], key: impl Fn(T) -> u6
             }
             j += len;
         }
-    } else { kept.extend((m..n).map(|j| pair(at(j)))); }
+    }
     let mut ranks = vec![range.start, range.end - 1];
     ranks.dedup();
     select(&mut kept, &ranks, Ord::cmp);
     let run = &mut kept[range];
     run.sort_unstable();
-    run.iter().map(|&(_, t)| place(t) as u32).collect()
+    listed(run.len(), |i| place(run[i].1) as u32)
 }
 
 /// The positions of the items of `x` whose ranks in a stable grade, ascending or descending where `down`, fall in `range`, in rank order. Positions break ties because taking from a stable grade observes them. A run nearer the end is found in the reversed order. `None` for complex numbers.

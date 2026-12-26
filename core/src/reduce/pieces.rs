@@ -23,7 +23,7 @@ pub fn fold_pieces<T: Copy, R: Reduction<T>>(
         pieces.push(Piece { range: start..end, lo, hi, own, front: (start < front).then(|| partial(start)), back: (back < end).then(|| partial(back)) });
     }
     let mut fits = parallel::pieces_of(&mut pieces, 1, usize::MAX, &|_, pieces| pieces.iter_mut().fold(true, |ok, piece| ok & piece.fold::<T, R>(dims, run)));
-    let partials: Vec<_> = pieces.into_iter().flat_map(|piece| [piece.front, piece.back]).flatten().collect();
+    let partials = Piece::partials(pieces);
     let mut last = usize::MAX;
     for (u, part) in partials {
         let folds = &mut totals[u * inner..(u + 1) * inner];
@@ -39,6 +39,9 @@ pub fn fold_pieces<T: Copy, R: Reduction<T>>(
 struct Piece<'a, S> { range: Range<usize>, lo: usize, hi: usize, own: &'a mut [S], front: Option<(usize, Vec<S>)>, back: Option<(usize, Vec<S>)> }
 
 impl<S: Copy> Piece<'_, S> {
+    /// The partial folds of `pieces`, in order. It compiles once for each type of total, and not for each reduction.
+    fn partials(pieces: Vec<Self>) -> Vec<(usize, Vec<S>)> { pieces.into_iter().flat_map(|piece| [piece.front, piece.back]).flatten().collect() }
+
     /// Produces the piece's items through `run`, folds each block into the piece's own folds or its partial folds, and gives whether every fold fits.
     fn fold<T: Copy, R: Reduction<T, Total = S>>(
         &mut self, dims: [usize; 3], run: &(dyn Fn(Range<usize>, &mut dyn FnMut(usize, Part<'_, T, S>)) + Sync)) -> bool {

@@ -284,6 +284,14 @@ pub unsafe fn appended<B, T>(out: &mut Vec<B>, n: usize, write: impl FnOnce(&mut
     result
 }
 
+/// `f(0)` up to `f(n - 1)`. The loop compiles inline in its caller. `collect`'s compiles in a chain of generic `Vec` functions for each closure, all in the one codegen unit that most edits optimize again, so generic code with many instances calls this.
+#[inline(always)]
+pub(crate) fn listed<B>(n: usize, mut f: impl FnMut(usize) -> B) -> Vec<B> {
+    let mut out = Vec::new();
+    unsafe { appended(&mut out, n, |slots| { for i in 0..n { slots[i].write(f(i)); } }) }
+    out
+}
+
 /// `out`'s slots as items. Each caller passes only slots that its loop has just written.
 ///
 /// # Safety
