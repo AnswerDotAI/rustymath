@@ -1228,6 +1228,13 @@ mod general {
         let f = eig(&defective, 2).unwrap();
         assert_eq!(f.values, [c(0.0, 1.0); 2]);
         check_units(&defective, 2, &f, bound, "a complex defective matrix");
+        // Skewed 2×2 Schur blocks (`|b| >> |c|`) and close complex pairs preserve backward stability.
+        let skewed64 = [0.0, 1e9, 1e9, 0.0, -1e-9, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 3.0];
+        check(&skewed64, 4, &eig(&skewed64, 4).unwrap(), bound, "a skewed 2×2 block (f64)");
+        let skewed32 = [0.0f32, 1e4, 1e4, 0.0, -1e-4, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 3.0];
+        check(&wide(&skewed32), 4, &widened(&eig(&skewed32, 4).unwrap()), 256.0 * f32::EPSILON as f64, "a skewed 2×2 block (f32)");
+        let close = [0.0, 1.0, 1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 + 1e-6, 0.0, 0.0, -(1.0 + 1e-6), 0.0];
+        check(&close, 4, &eig(&close, 4).unwrap(), bound, "close complex pairs");
         // In complex form, the cyclic permutation's single shifts make progress too.
         let f = eig(&complex(&cyclic), 4).unwrap();
         check_units(&complex(&cyclic), 4, &f, bound, "a cyclic permutation in complex form");

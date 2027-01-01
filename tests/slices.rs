@@ -273,9 +273,7 @@ mod reductions {
     #[test]
     fn extrema_beside_nan() {
         fn routes<T: Copy + Into<f64> + Send + Sync>(from: fn(f64) -> T) where Max: Reduction<T, Total = T>, Min: Reduction<T, Total = T> {
-            let step = |a: f64, v: f64, greatest: bool| {
-                if v.is_nan() { a } else if greatest { a.max(v) } else { a.min(v) }
-            };
+            let step = |a: f64, v: f64, greatest: bool| { if v.is_nan() { a } else if greatest { a.max(v) } else { a.min(v) } };
             let unit = |greatest: bool| if greatest { f64::NEG_INFINITY } else { f64::INFINITY };
             let want = |items: &mut dyn Iterator<Item = T>, greatest: bool| items.fold(unit(greatest), |a, v| step(a, v.into(), greatest));
             let check = |got: T, want: f64, case: &dyn Display| {
@@ -457,9 +455,7 @@ mod reductions {
                 let count = (len + 1).saturating_sub(width);
                 // The items of window `a` of the lane at `(i, k)`.
                 let window = |a: usize, i: usize, k: usize| (a..a + width).map(move |j| (i * len + j) * inner + k);
-                let each = |push: &mut dyn FnMut(usize, usize, usize)| {
-                    for i in 0..outer { for a in 0..count { for k in 0..inner { push(a, i, k) } } }
-                };
+                let each = |push: &mut dyn FnMut(usize, usize, usize)| { for i in 0..outer { for a in 0..count { for k in 0..inner { push(a, i, k) } } } };
                 let (mut sums, mut maxima, mut anys) = (Vec::new(), Vec::new(), Vec::new());
                 each(&mut |a, i, k| {
                     sums.push(window(a, i, k).map(|p| x[p]).sum::<i64>());
@@ -974,9 +970,7 @@ mod tolerant {
             let floor: Vec<f64> = ys.iter().map(|&y| t.floor(y)).chain(ys.iter().map(|&y| t.ceil(y))).collect();
             let residue: Vec<f64> = (0..6).map(|i| t.residue(xs[i], ys[i])).chain(ys.iter().map(|&y| t.residue(3.0, y))).collect();
             assert!(agree(&floors, &floor) && agree(&residues, &residue), "{floors:?} {residues:?}");
-            let check = |got: Vec<bool>, one: &dyn Fn(f64, f64) -> bool| {
-                assert_eq!(got, (0..6).map(|i| one(xs[i], ys[i])).collect::<Vec<_>>());
-            };
+            let check = |got: Vec<bool>, one: &dyn Fn(f64, f64) -> bool| { assert_eq!(got, (0..6).map(|i| one(xs[i], ys[i])).collect::<Vec<_>>()); };
             check(many(Equal(t), t, [xs, ys], 6), &|x, y| t.equal(x, y));
             check(many(NotEqual(t), t, [xs, ys], 6), &|x, y| !t.equal(x, y));
             check(many(Less(t), t, [xs, ys], 6), &|x, y| t.less(x, y));

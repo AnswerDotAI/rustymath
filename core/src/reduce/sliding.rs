@@ -55,10 +55,7 @@ fn hgw<T: Copy, R: Reduction<T>, const ONE: bool>(
 pub fn sliding<T: Copy + Sync, R: Reduction<T>>(data: &[T], [outer, len, inner]: [usize; 3], width: usize) -> (Vec<R::Total>, bool) {
     assert_eq!(data.len(), outer * len * inner, "the data must fill its dimensions");
     assert!((1..=len.max(1)).contains(&width), "a window lies within its lane");
-    let finished = |(totals, fits)| {
-        if fits { crate::events::taken(crate::events::Route::SlidingFold, data.len()); }
-        (totals, fits)
-    };
+    let finished = |(totals, fits)| { if fits { crate::events::taken(crate::events::Route::SlidingFold, data.len()); } (totals, fits) };
     let count = (len + 1).saturating_sub(width);
     if outer * count * inner == 0 { return finished((Vec::new(), true)); }
     // A window as long as a lane of single items is that lane's fold, which `along` runs side by side with its neighbours'. Wider lanes fold directly, starting from their first row.

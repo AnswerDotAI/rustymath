@@ -405,10 +405,7 @@ impl Formulas for Uniform {
     #[inline(always)]
     fn cdf_map<F: Float>(&self) -> impl Fn(F) -> F + Copy {
         let (min, _, width) = self.bounds::<F>();
-        move |x| {
-            let c = (x - min) / width;
-            if c < F::zero() { F::zero() } else if c > F::one() { F::one() } else { c }
-        }
+        move |x| { let c = (x - min) / width; if c < F::zero() { F::zero() } else if c > F::one() { F::one() } else { c } }
     }
     #[inline(always)]
     fn quantile_map<F: Float>(&self) -> impl Fn(F) -> F + Copy { let (min, _, width) = self.bounds::<F>(); move |p| min + p * width }
