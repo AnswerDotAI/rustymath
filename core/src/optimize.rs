@@ -5,7 +5,7 @@
 //! [`minimize`] and [`solve`] start from the start point moved inside the bounds, evaluate the function only inside them, and return the best point they evaluated. A NaN value counts as +∞. An error from the function stops the search and comes back as the front's error. A search that uses up its evaluations returns its best point with `converged` false.
 //!
 //! The Krylov methods use A only through its products. Conjugate gradients (CG) solves a symmetric positive definite system, MINRES a symmetric one, and GMRES any square one. Least squares runs CG or MINRES on the normal equations AᵀA x = Aᵀb, with one product with A and one with Aᵀ for each product with AᵀA. MINRES there gives the iterates of Fong and Saunders' LSMR, and CG those of CGLS, which match Paige and Saunders' LSQR. Running on AᵀA squares A's condition number. On ill-conditioned problems that costs some accuracy next to LSMR's and LSQR's own Golub–Kahan bidiagonalization, which works on A itself. A mapping's [`Mapping::precondition`] gives a preconditioner, an approximation to the inverse of the matrix the method runs on, which cuts the steps a solve needs. CG and MINRES apply it on each step, and GMRES on the right. CG and MINRES both build on the Lanczos process. MINRES and GMRES both track the residual through plane rotations, the same ones the tridiagonal and bidiagonal iterations use.
-use crate::{Native, linalg::{Factor, axpy, dot, givens, lstsq}, random::unit};
+use crate::{Native, linalg::{Factor, axpy, dot, givens, lstsq}, random::{below, unit}};
 use rand::{Rng, SeedableRng};
 use std::collections::VecDeque;
 
@@ -552,10 +552,7 @@ fn simplex<F: Native, O: Objective<F>>(search: &mut Search<'_, F, O>, x: &[F], t
         centroid.fill(F::zero());
         for i in (0..=n).filter(|&i| i != w) { axpy(&mut centroid, one / F::narrow(n as f64), &points[i * n..][..n]) }
         let worst = w * n..(w + 1) * n;
-        let mut moved = |out: &mut [F], t: F| {
-            for j in 0..n { out[j] = centroid[j] + t * (points[w * n + j] - centroid[j]) }
-            search.value(out)
-        };
+        let mut moved = |out: &mut [F], t: F| { for j in 0..n { out[j] = centroid[j] + t * (points[w * n + j] - centroid[j]) } search.value(out) };
         let fr = moved(&mut trial, -one)?;
         let (point, value) = if fr < values[b] {
             let fe = moved(&mut other, -expand)?;
@@ -595,10 +592,7 @@ fn powell<F: Native, O: Objective<F>>(search: &mut Search<'_, F, O>, tolerance: 
     let two = F::narrow(2.0);
     let mut x = search.best.clone();
     let mut fx = search.value(&mut x)?;
-    let coordinates = |directions: &mut [F], x: &[F]| {
-        directions.fill(F::zero());
-        for i in 0..n { directions[i * n + i] = first_step(x[i]) }
-    };
+    let coordinates = |directions: &mut [F], x: &[F]| { directions.fill(F::zero()); for i in 0..n { directions[i * n + i] = first_step(x[i]) } };
     let mut directions = vec![F::zero(); n * n];
     coordinates(&mut directions, &x);
     let mut coordinate = true;
@@ -732,34 +726,35 @@ fn evolution<F: Native, O: Objective<F>>(search: &mut Search<'_, F, O>, populati
     const SETTLED: f64 = 0.01;
     let Some(Bounds { lower, upper }) = search.bounds else { unreachable!() };
     let n = search.best.len();
+    let (half, settled) = (F::narrow(0.5), F::narrow(SETTLED));
+    let span = |lo: F, hi: F| half * hi - half * lo;
+    let lerp = |lo: F, hi: F, u: F| (lo * (F::one() - u) + hi * u).max(lo).min(hi);
+    let draw = |rng: &mut rand::rngs::ChaCha8Rng| F::narrow(unit(rng.next_u64()));
     let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
-    let mut uniform = move || F::narrow(unit(rng.next_u64()));
     let mut members = Vec::with_capacity(population * n);
     members.extend_from_slice(&search.best);
-    for _ in 1..population { for j in 0..n { members.push(lower[j] + (upper[j] - lower[j]) * uniform()) } }
+    for _ in 1..population { for j in 0..n { members.push(lerp(lower[j], upper[j], draw(&mut rng))) } }
     let mut values = vec![F::zero(); population];
     search.values(&mut members, &mut values)?;
-    let (mut trials, mut tried) = (members.clone(), values.clone());
-    let (half, settled) = (F::narrow(0.5), F::narrow(SETTLED));
-    let pick = |u: F, below: usize| ((u * F::narrow(below as f64)).to_usize().unwrap_or(0)).min(below - 1);
+    let (mut trials, mut tried) = (vec![F::zero(); population * n], vec![F::zero(); population]);
     loop {
         let (least, most) = values.iter().fold((F::infinity(), F::neg_infinity()), |(l, m), &v| (l.min(v), m.max(v)));
         let gathered = (0..n).all(|j| {
             let (l, m) = (0..population).fold((F::infinity(), F::neg_infinity()), |(l, m), i| (l.min(members[i * n + j]), m.max(members[i * n + j])));
-            m - l <= settled * (upper[j] - lower[j])
+            span(l, m) <= settled * span(lower[j], upper[j])
         });
         if most - least <= settled * least.abs() || gathered { break; }
-        let factor = half + half * uniform();
+        let factor = half + half * draw(&mut rng);
         for i in 0..population {
             let mut chosen = [i; 4];
-            for c in 1..4 { chosen[c] = loop { let r = pick(uniform(), population); if !chosen[..c].contains(&r) { break r; } }; }
+            for c in 1..4 { chosen[c] = loop { let r = below(population as u64, &mut rng) as usize; if !chosen[..c].contains(&r) { break r; } }; }
             let [_, p, q, r] = chosen;
-            let crossed = pick(uniform(), n);
+            let crossed = below(n as u64, &mut rng) as usize;
             for j in 0..n {
                 let parent = members[i * n + j];
-                trials[i * n + j] = if j == crossed || uniform() < F::narrow(0.7) {
-                    let v = members[p * n + j] + factor * (members[q * n + j] - members[r * n + j]);
-                    if v < lower[j] { half * (parent + lower[j]) } else if v > upper[j] { half * (parent + upper[j]) } else { v }
+                trials[i * n + j] = if j == crossed || draw(&mut rng) < F::narrow(0.7) {
+                    let h = half * members[p * n + j] + factor * span(members[r * n + j], members[q * n + j]);
+                    if h < half * lower[j] { half * parent + half * lower[j] } else if h > half * upper[j] { half * parent + half * upper[j] } else { h + h }
                 } else { parent };
             }
         }

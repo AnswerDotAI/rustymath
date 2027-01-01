@@ -339,9 +339,7 @@ fn joined(parts: &[Part], group: &[usize], broadcast: bool, steps: &mut Vec<Step
         let mut table = vec![0; len];
         for m in members() {
             let Part { steps: own, axes, stride, .. } = &parts[group[m]];
-            let add = |t: &mut usize, o: Option<usize>| {
-                *t = match o { Some(o) if *t != Steps::FILL => *t + o * stride, _ => Steps::FILL }
-            };
+            let add = |t: &mut usize, o: Option<usize>| { *t = match o { Some(o) if *t != Steps::FILL => *t + o * stride, _ => Steps::FILL } };
             let shifted: Vec<usize>;
             let along = if run.start == 0 { &pairs[m] } else { shifted = pairs[m].iter().map(|&a| a - run.start).collect(); &shifted };
             match (Mapping::new(axes, along, &within, len), own) {
@@ -948,9 +946,16 @@ impl Walk {
                 return None;
             }
         (0..s).map(|a| {
-            if self.along[a] != Some(a) || self.along[s + a] != Some(a) { return None; }
-            let (rows, read) = self.read(a, source[a])?;
-            match read[..] { [[n, moves], [w, 1]] if rows.start == 0 => Some([n, w, moves]), _ => None }
+            let unit = self.strides[a];
+            let (&Steps::Stride { start: 0, len: n, step: fn_step }, &Steps::Stride { start: 0, len: w, step: w_step }) =
+                (&self.steps[a], &self.steps[s + a])
+            else { return None; };
+            if unit == 0 || n == 0 || w == 0 { return None; }
+            let moves = if n == 1 { 1 }
+            else if self.along[a] == Some(a) && fn_step > 0 && fn_step as usize % unit == 0 { fn_step as usize / unit }
+            else { return None; };
+            if w > 1 && (self.along[s + a] != Some(a) || w_step != unit as isize) { return None; }
+            ((n - 1).checked_mul(moves)?.checked_add(w)? <= source[a]).then_some([n, w, moves])
         }).collect()
     }
     /// The transpose of a sum along a unit-step window axis: pad the sum's cotangent, read its windows with the window axis last, then add their sums through the remaining copy. Returns those three plans. The frame and window may lie on any source axis; other reads keep their positions.

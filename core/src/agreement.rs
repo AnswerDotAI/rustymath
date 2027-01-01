@@ -854,10 +854,7 @@ impl Mapping {
     pub fn composed(&self, outer: &Self, shape: &[usize], frame: &[usize], table: bool) -> Option<Self> {
         if let Some(mapping) = self.compose(outer, shape, frame) { return Some(mapping); }
         if !table { return None; }
-        let walked = |map: &Self, shape: &[usize]| {
-            let (base, steps) = map.to_walk(shape);
-            Steps::combined(base, &steps[..])
-        };
+        let walked = |map: &Self, shape: &[usize]| { let (base, steps) = map.to_walk(shape); Steps::combined(base, &steps[..]) };
         let inner = (count(shape) <= count(frame)).then(|| walked(self, shape));
         let at = |j: usize| match &inner {
             _ if j == Steps::FILL => j, Some(listed) => listed.get(j).copied().unwrap_or(Steps::FILL), None => self.get(j).unwrap_or(Steps::FILL)

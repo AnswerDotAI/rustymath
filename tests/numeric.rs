@@ -1170,6 +1170,18 @@ mod optimize {
         }
         let found = minimize(&mut bowl, &[0.0f32, 0.0], &Options::default()).unwrap();
         assert!(found.converged && (found.x[0] - 3.0).abs() < 1e-3 && (found.x[1] + 1.0).abs() < 1e-3, "{found:?}");
+        // Differential evolution handles wide finite bounds without overflowing width or midpoint arithmetic.
+        fn wide_de<F: rustymath::Native + std::fmt::Debug>(top: F) {
+            let mut neg = false;
+            let mut l1 = |x: &[F]| { neg |= x[0] < F::zero(); Ok::<_, Infallible>(F::narrow(0.25) * x[0].abs() + F::narrow(0.25) * x[1].abs()) };
+            let (lo, hi) = ([-top, -top], [top, top]);
+            let found = minimize(
+                &mut l1, &hi, &Options { method: Some(Method::Evolution), bounds: Some(Bounds { lower: &lo, upper: &hi }), population: Some(12),
+                    evaluations: Some(60), ..Default::default() }).unwrap();
+            assert!(neg && found.value < F::narrow(0.5) * top, "wide DE: {found:?}");
+        }
+        wide_de(1e308f64);
+        wide_de(3e38f32);
     }
 
     #[test]
@@ -1192,10 +1204,7 @@ mod optimize {
         assert!(!found.converged && found.evaluations == 25 && found.value < rosenbrock(&[-1.2, 1.0]).unwrap(), "{found:?}");
         // An error from the objective ends the search.
         let mut calls = 0;
-        let mut failing = |x: &[f64]| {
-            calls += 1;
-            if calls > 10 { Err("stopped") } else { Ok(x[0] * x[0] + x[1] * x[1]) }
-        };
+        let mut failing = |x: &[f64]| { calls += 1; if calls > 10 { Err("stopped") } else { Ok(x[0] * x[0] + x[1] * x[1]) } };
         assert_eq!(minimize(&mut failing, &[3.0, 1.0], &Options::default()), Err("stopped"));
         // NaN counts as +∞, so the search stays where the objective is defined.
         let mut holed = |x: &[f64]| Ok::<_, Infallible>(if x[0] < 0.5 { f64::NAN } else { x[0] * x[0] + x[1] * x[1] });
@@ -1301,46 +1310,28 @@ mod optimize {
         let forward = solved(&mut Curve(&xs), &[1.0, 1.0], 5, &options).unwrap();
         assert!(forward.converged && off(&forward.x, &[2.0, 0.3]) < 1e-8 && forward.evaluations < found.evaluations, "{forward:?}");
         // Rosenbrock's function as two equations, 10 (y - x²) = 0 and 1 - x = 0, whose root is (1, 1). With a vector–Jacobian product, the Jacobian comes from it, row by row, in place of forward differences.
-        let rosen = |p: &[f64], r: &mut [f64]| {
-            (r[0], r[1]) = (10.0 * (p[1] - p[0] * p[0]), 1.0 - p[0]);
-            Ok::<_, Infallible>(())
-        };
+        let rosen = |p: &[f64], r: &mut [f64]| { (r[0], r[1]) = (10.0 * (p[1] - p[0] * p[0]), 1.0 - p[0]); Ok::<_, Infallible>(()) };
         let differenced = solved(&mut { rosen }, &[-1.2, 1.0], 2, &options).unwrap();
         assert!(differenced.converged && off(&differenced.x, &[1.0, 1.0]) < 1e-10, "{differenced:?}");
-        let vjp = |u: &[f64], p: &[f64], g: &mut [f64]| {
-            (g[0], g[1]) = (-20.0 * p[0] * u[0] - u[1], 10.0 * u[0]);
-            Ok::<_, Infallible>(())
-        };
+        let vjp = |u: &[f64], p: &[f64], g: &mut [f64]| { (g[0], g[1]) = (-20.0 * p[0] * u[0] - u[1], 10.0 * u[0]); Ok::<_, Infallible>(()) };
         let exact = solved(&mut Differentiable { value: rosen, derivative: vjp }, &[-1.2, 1.0], 2, &options).unwrap();
         assert!(exact.converged && off(&exact.x, &[1.0, 1.0]) < 1e-10 && exact.evaluations < differenced.evaluations, "{exact:?}");
         // Data that no line fits gives the least-squares line, as `lstsq` gives it.
         let (t, y) = ([0.0, 1.0, 2.0, 3.0, 4.0], [1.0, 2.9, 5.2, 6.8, 9.1]);
-        let mut line = |c: &[f64], r: &mut [f64]| {
-            for i in 0..5 { r[i] = c[0] + c[1] * t[i] - y[i] }
-            Ok::<_, Infallible>(())
-        };
+        let mut line = |c: &[f64], r: &mut [f64]| { for i in 0..5 { r[i] = c[0] + c[1] * t[i] - y[i] } Ok::<_, Infallible>(()) };
         let found = solved(&mut line, &[0.0, 0.0], 5, &options).unwrap();
         let design: Vec<f64> = t.iter().flat_map(|&t| [1.0, t]).collect();
         let (best, _) = rustymath::linalg::lstsq(&design, &y, [5, 2], 1);
         assert!(found.converged && off(&found.x, &best) < 1e-7, "{found:?}");
         // Residuals a million times larger change nothing: the damping scales with the Jacobian's columns.
-        let mut steep = |p: &[f64], r: &mut [f64]| {
-            for i in 0..2 { r[i] = 1e6 * (p[i] - 2.0) }
-            Ok::<_, Infallible>(())
-        };
+        let mut steep = |p: &[f64], r: &mut [f64]| { for i in 0..2 { r[i] = 1e6 * (p[i] - 2.0) } Ok::<_, Infallible>(()) };
         let found = solved(&mut steep, &[1.0, 1.0], 2, &options).unwrap();
         assert!(found.converged && off(&found.x, &[2.0, 2.0]) < 1e-8, "{found:?}");
         // Where the residuals are infinite, or every difference for the Jacobian is NaN, the gradient test can't pass.
-        let mut pole = |p: &[f64], r: &mut [f64]| {
-            (r[0], r[1]) = (1.0 / p[0] - 1.0, p[1] - 1.0);
-            Ok::<_, Infallible>(())
-        };
+        let mut pole = |p: &[f64], r: &mut [f64]| { (r[0], r[1]) = (1.0 / p[0] - 1.0, p[1] - 1.0); Ok::<_, Infallible>(()) };
         let found = solved(&mut pole, &[0.0, 0.0], 2, &options).unwrap();
         assert!(!found.converged, "{found:?}");
-        let mut edge = |p: &[f64], r: &mut [f64]| {
-            for i in 0..2 { r[i] = (1.0 - p[i]).sqrt() - 0.5 }
-            Ok::<_, Infallible>(())
-        };
+        let mut edge = |p: &[f64], r: &mut [f64]| { for i in 0..2 { r[i] = (1.0 - p[i]).sqrt() - 0.5 } Ok::<_, Infallible>(()) };
         let found = solved(&mut edge, &[1.0, 1.0], 2, &options).unwrap();
         assert!(!found.converged, "{found:?}");
         // A search that runs out of evaluations returns its best point so far, and an error from the function ends it.
@@ -1362,10 +1353,7 @@ mod optimize {
 
     /// The products of the matrix `a`, whose rows hold `cols` items, with vectors.
     fn product(a: &[f64], cols: usize) -> impl FnMut(&[f64], &mut [f64]) -> Result<(), Infallible> + '_ {
-        move |v, out| {
-            for (i, o) in out.iter_mut().enumerate() { *o = (0..cols).map(|j| a[i * cols + j] * v[j]).sum() }
-            Ok(())
-        }
+        move |v, out| { for (i, o) in out.iter_mut().enumerate() { *o = (0..cols).map(|j| a[i * cols + j] * v[j]).sum() } Ok(()) }
     }
 
     /// The products of the transpose of `a`, whose rows hold `cols` items, with vectors, as a vector–Jacobian product.

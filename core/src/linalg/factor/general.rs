@@ -286,15 +286,40 @@ fn standard<T: Native>(mut a: T, mut b: T, mut c: T, mut d: T) -> ([T; 4], [Comp
     ([a, b, c, d], [Complex::new(a, im), Complex::new(d, -im)], (cs, sn))
 }
 
-/// The eigenvectors of the quasi-triangular `n`×`n` Schur form `t`, whose eigenvalues are `values`, as the rows of an `n`×`n` matrix. A real eigenvalue's vector fills its own row. A complex pair's first row holds the real part of the vector for the eigenvalue with the positive imaginary part, and its second row the imaginary part. Each vector comes from back substitution in `t - λ I`, as LAPACK's `dtrevc` does it, with a divisor smaller than `ε` times `t`'s size raised to that. Complex quotients follow Smith's method, which never squares a divisor. A vector whose items grow past the square root of the largest float scales down, so that sums of its products never overflow.
+/// Smallest safe divisor (`smin`) and rescaling threshold (`bound`) for Schur back substitution, from `t`'s ∞-norm.
+fn schur_scale<T: Scalar>(t: &[T], ld: usize, n: usize, subdiag: usize) -> (T::Real, T::Real) {
+    let inf_norm =
+        (0..n).fold(T::Real::zero(), |m, i| m.max(t[i * ld + i.saturating_sub(subdiag)..i * ld + n].iter().fold(T::Real::zero(), |s, x| s + x.abs1())));
+    let eps = T::Real::epsilon();
+    let smin = (eps * inf_norm).max(T::Real::min_positive_value() * <T::Real as crate::Float>::narrow(n as f64) / eps);
+    (smin, T::Real::max_value().sqrt())
+}
+
+/// Raises a divisor whose modulus is below `smin` to `smin`.
+#[inline]
+fn raised<T: Native>(d: Complex<T>, smin: T) -> Complex<T> { if d.modulus() < smin { Complex::new(smin, T::zero()) } else { d } }
+
+/// Solves `[a b; c d] x = [r0, r1]` by 2×2 LU with complete pivoting, raising tiny pivots to `smin`.
+fn solve_2x2<T: Native>(mut m: [Complex<T>; 4], mut r: [Complex<T>; 2], smin: T) -> [Complex<T>; 2] {
+    let p = (1..4).fold(0, |p, k| if m[k].abs1() > m[p].abs1() { k } else { p });
+    if p >= 2 {
+        m = [m[2], m[3], m[0], m[1]];
+        r.swap(0, 1);
+    }
+    if p % 2 == 1 { m = [m[1], m[0], m[3], m[2]]; }
+    let u00 = raised(m[0], smin);
+    let l = m[2].quotient(u00);
+    let u11 = raised(m[3] - l * m[1], smin);
+    let x1 = (r[1] - l * r[0]).quotient(u11);
+    let x0 = r[0].quotient(u00) - m[1].quotient(u00) * x1;
+    if p % 2 == 1 { [x1, x0] } else { [x0, x1] }
+}
+
+/// The eigenvectors of the quasi-triangular `n`×`n` Schur form `t`, whose eigenvalues are `values`, as the rows of an `n`×`n` matrix. A real eigenvalue's vector fills its own row. A complex pair's first row holds the real part of the vector for the eigenvalue with the positive imaginary part, and its second row the imaginary part. Each vector comes from back substitution in `t - λ I`, as LAPACK's `dtrevc` does it, with a divisor smaller than `ε` times `t`'s ∞-norm raised to that. Complex quotients follow Smith's method, which never squares a divisor. A vector whose items grow past the square root of the largest float scales down, so that sums of its products never overflow.
 fn quasi_vectors<T: Native>(t: &[T], ld: usize, n: usize, values: &[Complex<T>]) -> Vec<T> {
     let (zero, one) = (T::zero(), T::one());
-    // The first row of the diagonal block, of one row or two, that ends before row `end`.
     let block = |end: usize| if end >= 2 && t[(end - 1) * ld + end - 2] != zero { end - 2 } else { end - 1 };
-    let size = (0..n).fold(zero, |s, i| t[i * ld + i.saturating_sub(1)..i * ld + n].iter().fold(s, |s, x| s + x.abs()));
-    let smin = (T::epsilon() * size).max(T::min_positive_value() * T::narrow(n as f64) / T::epsilon());
-    let raised = |d: Complex<T>| if d.norm() < smin { Complex::new(smin, zero) } else { d };
-    let bound = T::max_value().sqrt();
+    let (smin, bound) = schur_scale(t, ld, n, 1);
     let mut x = vec![zero; n * n];
     let mut end = n;
     while end > 0 {
@@ -306,26 +331,27 @@ fn quasi_vectors<T: Native>(t: &[T], ld: usize, n: usize, values: &[Complex<T>])
             let (b, c) = (t[top * ld + top + 1], t[(top + 1) * ld + top]);
             (xr[top], xi[top + 1]) = if b.abs() >= c.abs() { (one, lambda.im / b) } else { (-lambda.im / c, one) };
         } else { xr[top] = one }
-        // Rows i to end - 1 are solved. Each step solves the diagonal block above them.
         let mut i = top;
         while i > 0 {
             let p = block(i);
-            let sum = |p: usize| {
-                let row = &t[p * ld + i..p * ld + end];
-                Complex::new(-dot(row, &xr[i..end]), xi.get(i..end).map_or(zero, |xi| -dot(row, xi)))
+            let sum = |r: usize| {
+                let row = &t[r * ld + i..r * ld + end];
+                Complex::new(-dot(row, &xr[i..end]), if xi.is_empty() { zero } else { -dot(row, &xi[i..end]) })
             };
-            let shifted = |p: usize| Complex::new(t[p * ld + p], zero) - lambda;
-            let solved = if i - p == 2 {
-                // Dividing the block by its largest item gives its determinant the scale of one item, as `smin` has.
-                let (a, b, c, d) = (shifted(p), t[p * ld + p + 1], t[(p + 1) * ld + p], shifted(p + 1));
-                let top = a.norm().max(d.norm()).max(b.abs()).max(c.abs());
-                let (a, b, c, d) = (a / top, b / top, c / top, d / top);
-                let (rp, rq, det) = (sum(p), sum(p + 1), raised((a * d - Complex::new(b * c, zero)) * top));
-                [(rp * d - rq * b).quotient(det), (a * rq - rp * c).quotient(det)]
-            } else { [sum(p).quotient(raised(shifted(p))), Complex::new(zero, zero)] };
-            for (row, x) in (p..i).zip(solved) { xr[row] = x.re; if let Some(xi) = xi.get_mut(row) { *xi = x.im } }
-            let largest = solved.iter().fold(zero, |m, x| m.max(x.re.abs()).max(x.im.abs()));
-            if largest > bound { for x in xr.iter_mut().chain(xi.iter_mut()) { *x = *x / largest } }
+            let shifted = |r: usize| Complex::new(t[r * ld + r], zero) - lambda;
+            let largest = if i - p == 2 {
+                let m = [shifted(p), Complex::from_real(t[p * ld + p + 1]), Complex::from_real(t[(p + 1) * ld + p]), shifted(p + 1)];
+                let [x0, x1] = solve_2x2(m, [sum(p), sum(p + 1)], smin);
+                (xr[p], xr[p + 1]) = (x0.re, x1.re);
+                if !xi.is_empty() { (xi[p], xi[p + 1]) = (x0.im, x1.im) }
+                x0.re.abs().max(x0.im.abs()).max(x1.re.abs()).max(x1.im.abs())
+            } else {
+                let v = sum(p).quotient(raised(shifted(p), smin));
+                xr[p] = v.re;
+                if !xi.is_empty() { xi[p] = v.im }
+                v.re.abs().max(v.im.abs())
+            };
+            if largest > bound { divide(&mut xr[p..end], largest); if !xi.is_empty() { divide(&mut xi[p..end], largest) } }
             i = p;
         }
         end = top;
@@ -438,10 +464,7 @@ fn single_shift<R: Native>(h: &mut [Complex<R>], ld: usize, zt: &mut [Complex<R>
                     h[(k + 1) * ld + k - 1] = zero;
                 }
                 let (v2, t2) = (v[1], (t1 * v[1]).re);
-                let reflect2 = |a: Complex<R>, b: Complex<R>, t1, v2| {
-                    let sum = t1 * a + b * t2;
-                    (a - sum, b - sum * v2)
-                };
+                let reflect2 = |a: Complex<R>, b: Complex<R>, t1, v2| { let sum = t1 * a + b * t2; (a - sum, b - sum * v2) };
                 let (x, y) = two_rows(h, ld, k, k + 1);
                 for (a, b) in x[k..=i2].iter_mut().zip(&mut y[k..=i2]) { (*a, *b) = reflect2(*a, *b, t1.conj(), v2) }
                 for row in h[i1 * ld..((k + 2).min(i) + 1) * ld].chunks_exact_mut(ld) { (row[k], row[k + 1]) = reflect2(row[k], row[k + 1], t1, v2.conj()); }
@@ -470,19 +493,15 @@ fn single_shift<R: Native>(h: &mut [Complex<R>], ld: usize, zt: &mut [Complex<R>
 /// The eigenvectors of the upper triangular `n`×`n` Schur form `t`, whose rows start `ld` items apart, as the rows of an `n`×`n` matrix. Row `k` solves `(t - t_kk I) x = 0`, with `x_k = 1` and zeros after it, by back substitution, as LAPACK's `ztrevc` does. Small divisors raise to `smin`, and large vectors scale down, as in `quasi_vectors`.
 fn triangular_vectors<R: Native>(t: &[Complex<R>], ld: usize, n: usize) -> Vec<Complex<R>> {
     let rzero = R::zero();
-    let size = (0..n).fold(rzero, |s, i| t[i * ld + i..i * ld + n].iter().fold(s, |s, x| s + x.norm()));
-    let smin = (R::epsilon() * size).max(R::min_positive_value() * R::narrow(n as f64) / R::epsilon());
-    let bound = R::max_value().sqrt();
+    let (smin, bound) = schur_scale(t, ld, n, 0);
     let mut x = vec![Complex::new(rzero, rzero); n * n];
     for (k, row) in x.chunks_exact_mut(n).enumerate() {
         let lambda = t[k * ld + k];
         row[k] = Complex::new(R::one(), rzero);
         for p in (0..k).rev() {
-            let d = t[p * ld + p] - lambda;
-            let d = if d.norm() < smin { Complex::new(smin, rzero) } else { d };
-            row[p] = (-dot(&t[p * ld + p + 1..p * ld + k + 1], &row[p + 1..=k])).quotient(d);
+            row[p] = (-dot(&t[p * ld + p + 1..p * ld + k + 1], &row[p + 1..=k])).quotient(raised(t[p * ld + p] - lambda, smin));
             let largest = row[p].re.abs().max(row[p].im.abs());
-            if largest > bound { let shrink = largest.recip(); for x in &mut row[p..=k] { *x = *x * shrink } }
+            if largest > bound { divide(&mut row[p..=k], Complex::from_real(largest)) }
         }
     }
     x
